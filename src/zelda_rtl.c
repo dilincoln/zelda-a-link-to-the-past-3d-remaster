@@ -1,3 +1,4 @@
+#include "hd2d/seamless.h"
 #include "hd2d/scene.h"
 #include "zelda_rtl.h"
 #include "variables.h"
@@ -485,6 +486,7 @@ void ReadFromFile(FILE *f, void *data, size_t n) {
 
 void StateRecorder_Load(StateRecorder *sr, FILE *f, bool replay_mode) {
   Hd2dFar_Forget();
+  Seamless_Forget();
   // todo: fix robustness on invalid data.
   uint32 hdr[8] = { 0 };
   ReadFromFile(f, hdr, sizeof(hdr));
@@ -563,6 +565,7 @@ void StateRecorder_Save(StateRecorder *sr, FILE *f) {
 
 void StateRecorder_ClearKeyLog(StateRecorder *sr) {
   printf("Clearing key log!\n");
+  Seamless_Forget();
   sr->base_snapshot.size = 0;
   SaveSnesState(&saveFunc, &sr->base_snapshot);
   ByteArray old_log = sr->log;
@@ -721,8 +724,9 @@ bool ZeldaRunFrame(int inputs) {
         StateRecorder_RecordPatchByte(&state_recorder, kRam_BugsFixed, &g_ram[kRam_BugsFixed], 1);
       }
 
-      if (enhanced_features0 != g_wanted_zelda_features) {
-        enhanced_features0 = g_wanted_zelda_features;
+      const uint32 wanted_features = g_wanted_zelda_features | (g_seamless_wanted ? kFeatures0_SeamlessWorld : 0);
+      if (enhanced_features0 != wanted_features) {
+        enhanced_features0 = wanted_features;
         EmuSyncMemoryRegion(&enhanced_features0, sizeof(enhanced_features0));
         StateRecorder_RecordPatchByte(&state_recorder, kRam_Features0, (uint8 *)&enhanced_features0, 4);
       }
@@ -890,4 +894,4 @@ void ZeldaWriteSram() {
   } else {
     fprintf(stderr, "Unable to write saves/sram.dat\n");
   }
-}
+}

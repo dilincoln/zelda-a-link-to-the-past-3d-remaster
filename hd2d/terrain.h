@@ -103,6 +103,9 @@ public:
   // Then only the vertices in these ranges, first and end, have changed.
   float wall_top() const { return lid_h_; }  // height of the walls of a room
   bool Clear(const Hd2dScene &s, std::vector<std::pair<int, int>> *changed);
+  // Was it built for this place? And for this very map?
+  bool BuiltFor(int x0, int y0, int w, bool dark) const { return !room_ && x0_ == x0 && y0_ == y0 && w_ == w && dark_ == dark && !seen_words_.empty(); }
+  bool Same(const Hd2dScene &s) const;
   void SetLeafPitch(float pitch) { leaf_pitch_ = pitch; }
   float leaf_pitch() const { return leaf_pitch_; }
   bool leaves() const { return leaves_; }
@@ -337,7 +340,7 @@ private:
   std::vector<int> blades_;       // and its first vertex
   std::vector<int> stone_at_, stone_first_, stone_end_, floor_first_;  // stone_at_: the first cell of the stone, bush or peg that stands on a cell. Its vertices are noted there, and of the floor of each cell, -1 for none
   std::vector<uint16_t> seen_words_;  // the map as it was given to Build
-  std::vector<uint8_t> seen_attr_;
+  std::vector<uint8_t> seen_attr_, seen_look_;
   std::vector<uint8_t> seen_rooms_;   // bytes of the rooms as they were given to Build
   std::vector<uint8_t> afloat_;   // objects that stand in the water
   std::vector<int> bank_;         // index into banks_ or -1

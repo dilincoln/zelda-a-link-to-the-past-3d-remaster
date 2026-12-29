@@ -1,3 +1,4 @@
+#include "hd2d/seamless.h"
 #include "hd2d/scene.h"
 #include "sprite.h"
 #include "dungeon.h"
@@ -3725,6 +3726,17 @@ void Sprite_ReloadAll_Overworld() {  // 89c499
 void Sprite_OverworldReloadAll_justLoad() {  // 89c49d
   Sprite_ResetAll_noDisable();
   Overworld_LoadSprites();
+  Sprite_ActivateAllProxima();
+}
+
+// Link has just walked over the border: what was killed over there a moment ago stays dead.
+void Sprite_OverworldReloadAll_justLoad_Seamless(int area) {
+  const uint8 *dead = Seamless_Loaded(area & 0x3f);
+  Sprite_ResetAll_noDisable();
+  Overworld_LoadSprites();
+  if (dead)
+    memcpy(overworld_sprite_was_loaded, dead, 0x200);
+  Hd2dFar_EnterArea(area);
   Sprite_ActivateAllProxima();
 }
 

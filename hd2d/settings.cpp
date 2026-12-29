@@ -18,7 +18,7 @@ extern "C" {
 #include "snes/ppu.h"
 }
 
-Hd2dPrefs g_hd2d_prefs = { 1, 1, 1, 1, 1, 1, 0, 128, 1, 100, 0, 0, 0, 0, {}, 0, 0, 0, 0, -1 };
+Hd2dPrefs g_hd2d_prefs = { 1, 1, 1, 1, 1, 1, 0, 128, 1, 100, 0, 0, 0, 0, {}, 0, 0, 0, 0, -1, 1 };
 
 namespace {
 const char kFile[] = "saves/hd2d_settings.txt";
@@ -27,9 +27,9 @@ unsigned g_turned;           // when something was changed that shows in the pic
 int g_row, g_page, g_wait = -1, g_taken;   // g_wait: the control that gets a new key
 
 // [ \ ] stand for the three letters with dots
-enum Row { kView, kAngle, kFilters, kEffects, kDay, kHour, kCamera, kSoft, kPicture, kFps, kFull, kVolume, kPlaces, kMusic, kRumble, kItems, kGame, kLanguage, kKeyPage, kDefaults, kBack, kRows };
+enum Row { kView, kAngle, kSeamless, kFilters, kEffects, kDay, kHour, kCamera, kSoft, kPicture, kFps, kFull, kVolume, kPlaces, kMusic, kRumble, kItems, kGame, kLanguage, kKeyPage, kDefaults, kBack, kRows };
 const char *const kNames[kRows][2] = {
-  { "3D-ANSICHT", "3D VIEW" }, { "KAMERAWINKEL", "CAMERA ANGLE" }, { "LEUCHTEN UND TIEFE", "GLOW AND DEPTH" }, { "EFFEKTE", "EFFECTS" }, { "TAG UND NACHT", "DAY AND NIGHT" }, { "UHRZEIT", "TIME OF DAY" },
+  { "3D-ANSICHT", "3D VIEW" }, { "KAMERAWINKEL", "CAMERA ANGLE" }, { "NAHTLOSE OBERWELT", "SEAMLESS OVERWORLD" }, { "LEUCHTEN UND TIEFE", "GLOW AND DEPTH" }, { "EFFEKTE", "EFFECTS" }, { "TAG UND NACHT", "DAY AND NIGHT" }, { "UHRZEIT", "TIME OF DAY" },
   { "BOSS-KAMERA", "BOSS CAMERA" }, { "WEICHE KAMERA", "SOFT CAMERA" }, { "BILDFILTER...", "PICTURE FILTERS..." }, { "BILDRATE ZEIGEN", "SHOW FRAME RATE" }, { "VOLLBILD", "FULL SCREEN" },
   { "LAUTST[RKE", "VOLUME" }, { "KLANG NACH ORT", "SOUND OF THE PLACE" }, { "EIGENE MUSIK", "OWN MUSIC" },
   { "VIBRATION", "RUMBLE" }, { "ITEMWECHSEL MIT L/R", "SWITCH ITEMS WITH L/R" }, { "SPRACHE DES SPIELS", "LANGUAGE OF THE GAME" }, { "SPRACHE DIESES MEN]S", "LANGUAGE OF THIS MENU" },
@@ -94,6 +94,7 @@ void Change(int row, int by) {  // by 0: the main button
   case kFps: Hd2d_Switch(3); break;
   case kDay: hd2d::ClockSet(!hd2d::ClockOn()); break;
   case kHour: hd2d::ClockSkip(by < 0 ? -1.0f : 1.0f); break;
+  case kSeamless: flip(p.seamless); break;
   case kCamera: flip(p.camera); break;
   case kSoft: flip(p.soft); break;
   case kPicture: if (!by) g_page = 2, g_row = 0; return;
@@ -110,7 +111,7 @@ void Change(int row, int by) {  // by 0: the main button
     if (by) return;
     const int german = p.german, full = p.fullscreen, game = p.game_language;
     const bool music = p.own_music != 0;
-    p = Hd2dPrefs{ 1, 1, 1, 1, 1, 1, full, 128, german, 100, 0, 0, 0, 0, {}, 0, 0, 0, 0, game };
+    p = Hd2dPrefs{ 1, 1, 1, 1, 1, 1, full, 128, german, 100, 0, 0, 0, 0, {}, 0, 0, 0, 0, game, 1 };
     if (!music) SwitchMusic();
     SetPicture(0, true), SetPicture(1, false), SetPicture(2, true), SetPicture(3, false), hd2d::ClockSet(true), ApplyItems(), ResetControlKeys();
     break;
@@ -163,6 +164,7 @@ void ValueOf(int row, char *to, size_t size) {
   case kFps: on(Hd2d_IsOn(3)); break;
   case kDay: on(hd2d::ClockOn()); break;
   case kHour: { const float h = hd2d::ClockHour(); snprintf(to, size, "%02d:%02d", (int)h % 24, (int)(h * 60) % 60); break; }
+  case kSeamless: on(p.seamless); break;
   case kCamera: on(p.camera); break;
   case kSoft: on(p.soft); break;
   case kFull: on(p.fullscreen); break;
@@ -214,6 +216,7 @@ extern "C" void Hd2dSettings_Load(void) {
       if (!strcmp(name, "tube_old")) p.tube_old = v != 0;
       if (!strcmp(name, "tube_fine")) p.tube_fine = v != 0;
       if (!strcmp(name, "game_language")) p.game_language = v;
+      if (!strcmp(name, "seamless")) p.seamless = v != 0;
       if (!strcmp(name, "grey")) p.grey = v != 0;
       if (!strcmp(name, "angle")) p.angle = std::min(std::max(v, (int)kHd2dAngle_Least), (int)kHd2dAngle_Most) - kHd2dAngle_Usual;
       int tune;
@@ -242,7 +245,7 @@ extern "C" void Hd2dSettings_Save(void) {
   fprintf(f, "view %d\nfilters %d\neffects %d\nfps %d\n", Hd2d_IsOn(0), Hd2d_IsOn(1), Hd2d_IsOn(2), Hd2d_IsOn(3));
   fprintf(f, "camera %d\nsoft %d\nrumble %d\nplaces %d\nmusic %d\nitems %d\nfullscreen %d\ngerman %d\nvolume %d\nsharp %d\n", p.camera, p.soft, p.rumble, p.place_sound, p.own_music, p.item_switch, p.fullscreen, p.german, p.volume, p.sharp);
   fprintf(f, "refine %d\ntv %d\nscan %d\ngrey %d\ntube %d\ntube_old %d\ntube_fine %d\n", p.refine, p.tv, p.scan, p.grey, p.tube, p.tube_old, p.tube_fine);
-  fprintf(f, "angle %d\n", kHd2dAngle_Usual + p.angle);
+  fprintf(f, "angle %d\nseamless %d\n", kHd2dAngle_Usual + p.angle, p.seamless);
   if (p.game_language >= 0) fprintf(f, "game_language %d\n", p.game_language);
   for (int i = 0; i < 5; i++) fprintf(f, "tune%d %d\n", i, p.tune[i]);
   for (int i = 0; i < 12; i++) if (ControlKeyChanged(i)) fprintf(f, "key%d %d\n", i, GetControlKey(i));
@@ -330,7 +333,7 @@ extern "C" void Hd2dSettings_Draw(unsigned *pixels, int width, int height, int r
     hd2d::Text(pixels, width, x0 + (w - (int)strlen(does) * 6) / 2, y0 + 38, does, grey);
     return;
   }
-  const int rows = g_page ? 13 : (int)kRows, step = g_page ? 10 : 9, w = 224, h = rows * step + 32, x0 = (width - w) / 2, y0 = (height - h) / 2;
+  const int rows = g_page ? 13 : (int)kRows, step = g_page ? 10 : rows > 21 ? 8 : 9, w = 224, h = rows * step + 32, x0 = (width - w) / 2, y0 = (height - h) / 2;
   frame(x0, y0, w, h, 14);
   const char *title = g_page ? T("TASTEN", "KEYS") : T("EINSTELLUNGEN", "SETTINGS");
   hd2d::Text(pixels, width, x0 + (w - (int)strlen(title) * 6) / 2, y0 + 4, title, bright);

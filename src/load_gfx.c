@@ -56,7 +56,7 @@ static const uint8 kMainTilesets[37][8] = {
   { 22,  57,  29,  23, 64, 65, 57, 30},
   {  0,  70,  57, 114, 64, 65, 57, 15},
 };
-static const uint8 kSpriteTilesets[144][4] = {
+const uint8 kSpriteTilesets[144][4] = {
   { 0, 73,   0,  0},
   {70, 73,  12, 29},
   {72, 73,  19, 29},

@@ -1,4 +1,5 @@
 #include "overworld.h"
+#include "tile_detect.h"
 #include "hud.h"
 #include "load_gfx.h"
 #include "dungeon.h"
@@ -11,6 +12,7 @@
 #include "player_oam.h"
 #include "snes/snes_regs.h"
 #include "assets.h"
+#include "hd2d/seamless.h"
 
 const uint16 kOverworld_OffsetBaseX[64] = {
   0,     0, 0x400, 0x600, 0x600, 0xa00, 0xa00, 0xe00,
@@ -770,6 +772,7 @@ void Module09_00_PlayerControl() {  // 82a53c
     }
     Hud_HandleItemSwitchInputs();
   }
+  Seamless_BeginStep();
   if (trigger_special_entrance)
     Overworld_AnimateEntrance();
   Link_Main();
@@ -778,6 +781,7 @@ void Module09_00_PlayerControl() {  // 82a53c
   current_area_of_player = (link_y_coord & 0x1e00) >> 5 | (link_x_coord & 0x1e00) >> 8;
   Graphics_LoadChrHalfSlot();
   Overworld_OperateCameraScroll();
+  Seamless_FollowLink();
   if (main_module_index != 11) {
     Overworld_UseEntrance();
     Overworld_DwDeathMountainPaletteAnimation();
@@ -788,6 +792,11 @@ void Module09_00_PlayerControl() {  // 82a53c
 }
 
 void OverworldHandleTransitions() {  // 82a9c4
+  if (Seamless_EndStep()) {
+    if (!Seamless_Outside(link_x_coord + 8, link_y_coord + 12))
+      Overworld_CheckSpecialSwitchArea();
+    return;
+  }
   if (BYTE(overworld_screen_trans_dir_bits2))
     OverworldHandleMapScroll();
   int dir;
@@ -1812,6 +1821,7 @@ void LoadOverworldFromDungeon() {  // 82e4a3
 
 void Overworld_LoadNewScreenProperties() {  // 82e58b
   tilemap_location_calc_mask = ~7;
+  Seamless_Forget();
   Overworld_LoadGFXAndScreenSize();
   BYTE(overworld_right_bottom_bound_for_scroll) = 0xe4;
   overworld_area_is_big &= 0xff;
@@ -2655,7 +2665,12 @@ int Decompress_bank02(uint8 *dst, const uint8 *src) {  // 82febb
 uint8 Overworld_ReadTileAttribute(uint16 x, uint16 y) {  // 85faa2
   int t = ((x - overworld_offset_base_x) & overworld_offset_mask_x);
   t |= ((y - overworld_offset_base_y) & overworld_offset_mask_y) << 3;
-  return kSomeTileAttr[dung_bg2[t >> 1]];
+  return kSomeTileAttr[Seamless_Outside(x << 3, y) ? Seamless_BlockAt(x << 3, y) : dung_bg2[t >> 1]];
+}
+
+void Overworld_SetFixedColAndScrollIfNeeded() {
+  if (sram_progress_indicator >= 2)
+    Overworld_SetFixedColAndScroll();
 }
 
 void Overworld_SetFixedColAndScroll() {  // 8bfe70
@@ -3219,6 +3234,8 @@ void Overworld_UseEntrance() {  // 9bbbf4
   uint16 pos = ((yc - overworld_offset_base_y) & overworld_offset_mask_y) * 8 +
     ((xc - overworld_offset_base_x) & overworld_offset_mask_x);
 
+  if (Seamless_Outside(link_x_coord, yc))
+    return;
   int x = dung_bg2[pos >> 1] * 4;
   const uint16 *map8p = GetMap16toMap8Table();
 
@@ -3292,6 +3309,9 @@ uint16 Overworld_ToolAndTileInteraction(uint16 x, uint16 y) {  // 9bbd82
   uint16 pos = ((y - overworld_offset_base_y) & overworld_offset_mask_y) * 8 +
     ((x - overworld_offset_base_x) & overworld_offset_mask_x);
   uint16 attr = overworld_tileattr[pos >> 1], yv;
+
+  if (Seamless_Outside(x << 3, y))
+    return Overworld_GetTileAttributeAtLocation(x, y);  // nothing changes in an area that is not loaded
 
   if (!(link_item_in_hand & 2)) {
     if (!(link_item_in_hand & 0x40)) {
@@ -3386,6 +3406,8 @@ uint16 Overworld_GetLinkMap16Coords(Point16U *xy) {  // 9bbf64
 uint8 Overworld_HandleLiftableTiles(Point16U *pt_arg) {  // 9bbf9d
   uint16 pos = Overworld_GetLinkMap16Coords(pt_arg);
   Point16U pt = *pt_arg;
+  if (Seamless_Outside(pt.x, pt.y))
+    return Overworld_GetTileAttributeAtLocation(pt.x >> 3, pt.y);
   uint16 a = overworld_tileattr[pos >> 1], y;
   if ((y = 0, a == 0x36d) || (y = 1, a == 0x36e) || (y = 2, a == 0x374) || (y = 3, a == 0x375) ||
       (y = 0, a == 0x23b) || (y = 1, a == 0x23c) || (y = 2, a == 0x23d) || (y = 3, a == 0x23e)) {
@@ -3415,6 +3437,8 @@ int Overworld_SmashRockPile(bool down_one_tile, Point16U *pt) {  // 9bc055
   link_y_coord += down_one_tile ? 8 : 0;
   uint16 pos = Overworld_GetLinkMap16Coords(pt);
   link_y_coord = bak;
+  if (Seamless_Outside(pt->x, pt->y))
+    return -1;
   uint16 a = dung_bg2[pos >> 1];
   uint8 y = 0;
   if ((y = 0, a == 0x226) || (y = 1, a == 0x227) || (y = 2, a == 0x228) || (y = 3, a == 0x229)) {
@@ -3469,6 +3493,9 @@ void Overworld_BombTiles32x32(uint16 x, uint16 y) {  // 9bc0f8
 
 void Overworld_BombTile(int x, int y) {  // 9bc155
   int a, j, k;
+
+  if (Seamless_Outside(x, y))
+    return;
 
   int pos = ((y - overworld_offset_base_y & overworld_offset_mask_y) << 3) +
     ((x >> 3) - overworld_offset_base_x & overworld_offset_mask_x);

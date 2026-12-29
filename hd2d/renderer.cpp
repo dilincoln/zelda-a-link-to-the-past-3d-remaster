@@ -2,12 +2,16 @@
 #include "third_party/gl_core/gl_core_3_1.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -17,11 +21,16 @@
 #include "hd2d/hd2d.h"
 #include "hd2d/notice.h"
 #include "hd2d/scene.h"
+#include "hd2d/seamless.h"
 #define HD2D_FILTERS_CODE
 #include "hd2d/filters.h"
 #include "hd2d/shaders.h"
 #include "hd2d/stage.h"
 #include "hd2d/terrain.h"
+extern "C" {
+#include "src/assets.h"
+#include "src/tile_detect.h"
+}
 
 namespace hd2d {
 namespace {
@@ -198,8 +207,8 @@ class MapTexture {
   }
 
 public:
-  // spare: cells below the map, with drawings that are not complete on it
-  void Update(const Hd2dScene &s, const std::vector<SpareCell> &spare, const std::vector<std::array<uint8_t, 64>> &painted) {
+  // spare: cells below the map, with drawings that are not complete on it. send: false in another thread, there is no OpenGL
+  void Update(const Hd2dScene &s, const std::vector<SpareCell> &spare, const std::vector<std::array<uint8_t, 64>> &painted, bool send = true) {
     const int spare_h = s.w > 0 ? (int)spare.size() / s.w : 0;
     bool all = s.h + spare_h != rows_ || s.w != w_ || s.h != h_ || s.bg_tile_addr != addr_ || s.x0 != x0_ || s.y0 != y0_;
     if (all) {
@@ -217,7 +226,7 @@ public:
       any |= pal_changed[i];
     }
     memcpy(pal_, s.cgram, sizeof(pal_));
-    if (!any && version_ == s.map_version) return;
+    if (!any && !unsent_ && version_ == s.map_version) return;
     version_ = s.map_version;
     if (s.falls) ShoreColours(s);
     int lo = rows_, hi = -1;
@@ -264,12 +273,20 @@ public:
         lo = std::min(lo, y), hi = std::max(hi, y);
       }
     }
+    unsent_ |= all;
+    if (!send) return;
+    drawn_ = hi >= lo || unsent_;
+    if (unsent_) { Send(); return; }
     if (hi < lo) return;
-    drawn_ = true;
+    glBindTexture(GL_TEXTURE_2D, tex_);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, lo * 8, w_ * 8, (hi - lo + 1) * 8, GL_RGBA, GL_UNSIGNED_BYTE, &pixels_[lo * 8 * w_ * 8]);
+  }
+  void Send() {
+    if (!unsent_) return;
+    unsent_ = false;
     if (!tex_) tex_ = MakeTexture(GL_NEAREST);
     glBindTexture(GL_TEXTURE_2D, tex_);
-    if (all) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w_ * 8, rows_ * 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels_.data());
-    else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, lo * 8, w_ * 8, (hi - lo + 1) * 8, GL_RGBA, GL_UNSIGNED_BYTE, &pixels_[lo * 8 * w_ * 8]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w_ * 8, rows_ * 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels_.data());
   }
   // The falling water at Zora's waterfall: strands that run down, in the four colours it is drawn with.
   void Flow(const Hd2dScene &s, float time) {
@@ -355,11 +372,105 @@ private:
   std::vector<uint8_t> look_;
   int flow_step_ = -1;
   bool drawn_ = false;  // since the last call of Flow
+  bool unsent_ = false; // the texture has another size or place
   GLuint tex_ = 0;
 };
 
 #include "hd2d/effects.h"
 #include "hd2d/stage_draw.h"
+
+// ---------------------------------------------------------- the areas ahead --
+// All that is made for one area.
+struct Ground {
+  Terrain terrain;
+  MapTexture map;
+  GLuint vao = 0, vbo = 0;
+  size_t sent = 0;      // so many vertices are on the graphics card
+  bool Sent() const { return sent >= terrain.vertices().size(); }
+  void Send(size_t most = SIZE_MAX) {  // from there on. A dense wood takes 180 MB, too much for one picture
+    const auto &v = terrain.vertices();
+    const size_t n = std::min(most, v.size() - std::min(sent, v.size()));
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    if (!sent) glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(Vertex), n == v.size() ? v.data() : nullptr, GL_DYNAMIC_DRAW);
+    if (sent || n < v.size()) glBufferSubData(GL_ARRAY_BUFFER, sent * sizeof(Vertex), n * sizeof(Vertex), v.data() + sent);
+    sent += n;
+  }
+};
+
+// The shape of an area takes a tenth of a second to build. With an overworld without stops that must not happen when Link
+// steps over a border, so another thread builds the areas close by in time. The one he has left stays here too.
+class Ahead {
+public:
+  ~Ahead() { Wait(); }
+  // Once in each picture, never much at a time.
+  void Work(const Hd2dScene &s, float pitch, const Ground *in_use) {
+    if (thread_.joinable()) {
+      if (!done_) return;
+      Wait();
+    }
+    if (busy_) {
+      if (!busy_->ground.Sent()) busy_->ground.Send(100000); else busy_->ground.map.Send(), busy_ = nullptr;
+      return;
+    }
+    int areas[4];
+    const int count = Hd2dScene_Ahead(areas);
+    for (int i = 0; i < count; i++) {
+      const int a = areas[i];
+      bool ready = false;
+      for (Slot &slot : slots_)
+        if (slot.ground.terrain.BuiltFor((a & 7) * 512 - kHd2dMargin * 8, (a >> 3) * 512 - kHd2dMargin * 8, (kOverworldMapIsSmall[a] ? 64 : 128) + 2 * kHd2dMargin, s.dark_world) && !Turned(slot, pitch))
+          ready = true, slot.used = ++now_;
+      if (ready) continue;
+      Slot *old = nullptr;
+      for (Slot &slot : slots_) if (&slot.ground != in_use && (!old || slot.used < old->used)) old = &slot;
+      old->used = ++now_;
+      if (!scene_) scene_.reset(new Hd2dScene());
+      Hd2dScene_CaptureAhead(scene_.get(), a);
+      done_ = false, busy_ = old;
+      Ground *g = &old->ground;
+      g->terrain.SetLeafPitch(pitch);
+      thread_ = std::thread([this, g] {
+        g->terrain.Build(*scene_), g->sent = 0;
+        g->map.Update(*scene_, g->terrain.spare(), g->terrain.painted(), false);
+        done_ = true;
+      });
+      return;
+    }
+  }
+  // Exchanges `now` for the one of scene s, if it is here. Small differences are put right. Returns where the old one is, or nullptr.
+  Ground *Take(const Hd2dScene &s, Ground &now, float pitch) {
+    if (!s.open_world || s.grove || s.falls) return nullptr;
+    if (busy_ && scene_->x0 == s.x0 && scene_->y0 == s.y0 && scene_->w == s.w) Wait();
+    for (Slot &slot : slots_) {
+      Terrain &t = slot.ground.terrain;
+      if ((thread_.joinable() && &slot == busy_) || !t.BuiltFor(s.x0, s.y0, s.w, s.dark_world)) continue;
+      std::vector<std::pair<int, int>> changed;
+      const bool same = !Turned(slot, pitch) && t.Same(s), fits = same || (!Turned(slot, pitch) && t.Clear(s, &changed));
+      if (getenv("HD2D_DEV") && !same) printf("ahead: area at %d,%d is different (%d)\n", s.x0, s.y0, fits ? 0 : t.refused_);
+      if (!fits) { t = Terrain(); return nullptr; }
+      if (!same) slot.ground.sent = 0;
+      if (!slot.ground.Sent()) slot.ground.Send();
+      std::swap(slot.ground, now);
+      slot.used = ++now_;
+      if (busy_ == &slot) busy_ = nullptr;
+      return &slot.ground;
+    }
+    if (s.open_world && getenv("HD2D_DEV")) printf("ahead: area at %d,%d was not ready\n", s.x0, s.y0);
+    return nullptr;
+  }
+  void Wait() { if (thread_.joinable()) thread_.join(); }  // Terrain::Build must not run twice at a time
+  void Init(void (*mesh)(GLuint, GLuint)) {
+    for (Slot &slot : slots_) glGenVertexArrays(1, &slot.ground.vao), glGenBuffers(1, &slot.ground.vbo), mesh(slot.ground.vao, slot.ground.vbo);
+  }
+private:
+  struct Slot { Ground ground; unsigned used = 0; };
+  static bool Turned(const Slot &slot, float pitch) { return slot.ground.terrain.leaves() && std::fabs(slot.ground.terrain.leaf_pitch() - pitch) > 0.001f; }
+  Slot slots_[3], *busy_ = nullptr;  // two may be close at a time. busy_: is being built, or waits to be sent
+  std::unique_ptr<Hd2dScene> scene_;
+  std::thread thread_;
+  std::atomic<bool> done_{ false };
+  unsigned now_ = 0;
+};
 
 // ---------------------------------------------------------------- renderer --
 class Renderer {
@@ -376,6 +487,7 @@ private:
   void UploadHud(const Hd2dScene &s);
   void UploadCover(const Hd2dScene &s);
   void DrawGeometry(const Shader &sh);
+  void DrawFading(const Shader &sh);
   void DrawFront(const Shader &sh, const GLint *first, const GLsizei *count);
   void LookForLink(const Shader &sh);
   void DrawRain(const Mat4 &vp, const Vec3 &at, float time, int rw, int rh);
@@ -404,10 +516,15 @@ private:
   bool in_land_ = false;
   float land_shown_ = 0;
   Shader *shadow_sh_, *scene_sh_, *ao_sh_, *blur_sh_, *bright_sh_, *dof_sh_, *final_sh_, *mote_sh_, *rain_sh_, *sky_sh_, *warp_sh_;
-  MapTexture map_;
-  Terrain terrain_;
+  Ground ground_;
+  Terrain &terrain_ = ground_.terrain;
+  Ahead ahead_;
+  Ground *fades_ = nullptr;      // the ground of the area he has just left, how far the new one has taken its place, and how much lower it counts its heights
+  float new_share_ = 1, fades_level_ = 0;
+  float cover_share_ = 0, rain_share_ = 0;  // the drawing over everything and the rain come and go slowly on the open overworld
+  struct { float mix, x, y, fixed[3]; bool figures; } cover_ = {};
   uint32_t terrain_version_ = 0;
-  GLuint empty_vao_, map_vao_, map_vbo_, spr_vao_, spr_vbo_, mote_vao_, mote_vbo_, rain_vao_, rain_vbo_;
+  GLuint empty_vao_, spr_vao_, spr_vbo_, mote_vao_, mote_vbo_, rain_vao_, rain_vbo_;
   int spr_count_ = 0, ghosts_ = 0, cloak_count_ = 0, crown_first_ = 0, crown_count_ = 0;  // the last ones are ghosts, and after them Link below the cape
   Shader *cloak_sh_;
   GLuint behind_ = 0;            // a copy of the picture without him
@@ -520,7 +637,7 @@ void Renderer::Init() {
   warp_sh_ = new Shader(kScreenVs, kWarpFs);
   cloak_sh_ = new Shader(kCloakVs, kCloakFs), shade_sh_ = new Shader(kShadeVs, kShadeFs);
   glGenVertexArrays(1, &empty_vao_);
-  glGenVertexArrays(1, &map_vao_), glGenBuffers(1, &map_vbo_), SetupMesh(map_vao_, map_vbo_);
+  glGenVertexArrays(1, &ground_.vao), glGenBuffers(1, &ground_.vbo), SetupMesh(ground_.vao, ground_.vbo), ahead_.Init(SetupMesh);
   glGenVertexArrays(1, &spr_vao_), glGenBuffers(1, &spr_vbo_), SetupMesh(spr_vao_, spr_vbo_);
 
   float seeds[90 * 4];
@@ -551,6 +668,12 @@ void Renderer::Init() {
   glBindFramebuffer(GL_FRAMEBUFFER, shadow_fbo_);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadow_tex_, 0);
   glDrawBuffer(GL_NONE), glReadBuffer(GL_NONE);
+}
+
+// The drawing of a figure, from `at` on within its half of the tiles.
+static const uint16_t *PartTiles(const Hd2dScene &s, const Hd2dPart &p, int at) {
+  at = (p.addr + at) & 0x7fff;
+  return p.sheet && at >= kHd2dSheetAddr && at < kHd2dSheetAddr + 0x1000 ? &s.sheets[p.sheet - 1].tiles[at - kHd2dSheetAddr] : &s.vram[at];
 }
 
 void Renderer::UploadSprites(const Hd2dScene &s, const Mat4 &vp, int width, int height) {
@@ -593,7 +716,7 @@ void Renderer::UploadSprites(const Hd2dScene &s, const Mat4 &vp, int width, int 
       for (int y = q.size - 1; y >= q.hidden && q.y + y + 1 > low; y--) {
         const int sy = q.flip_y ? q.size - 1 - y : y;
         for (int sx = 0; sx < q.size; sx += 8) {
-          const uint16_t *a = &s.vram[(q.addr + ((((q.tile >> 4) + (sy >> 3)) & 15) << 4 | ((q.tile + (sx >> 3)) & 15)) * 16 + (sy & 7)) & 0x7fff];
+          const uint16_t *a = PartTiles(s, q, (((q.tile >> 4) + (sy >> 3)) & 15) << 8 | ((q.tile + (sx >> 3)) & 15) << 4 | (sy & 7));
           if (a[0] | a[8]) low = q.y + y + 1;
         }
       }
@@ -655,13 +778,13 @@ void Renderer::UploadSprites(const Hd2dScene &s, const Mat4 &vp, int width, int 
       if (p.stone_x < 0 || p.stone_y < 0 || p.stone_x + p.size > room || p.stone_y + p.size > room) continue;
       ox = p.stone % 8 * 32 + p.stone_x, oy = (p.stone == kHd2dCrown ? crown_top : stones_y + p.stone / 8 * 32) + p.stone_y;
     }
-    const uint16_t *pal = s.cgram + p.palette * 16;
+    const uint16_t *pal = p.sheet ? s.sheets[p.sheet - 1].colours + (p.palette - 8) * 16 : s.cgram + p.palette * 16;
     for (int y = p.hidden; y < p.size; y++) {
       int sy = p.flip_y ? p.size - 1 - y : y;
       for (int x = 0; x < p.size; x++) {
         int sx = p.flip_x ? p.size - 1 - x : x;
         int tile = (((p.tile >> 4) + (sy >> 3)) & 15) << 4 | ((p.tile + (sx >> 3)) & 15);
-        const uint16_t *a = &s.vram[(p.addr + tile * 16 + (sy & 7)) & 0x7fff];
+        const uint16_t *a = PartTiles(s, p, tile * 16 + (sy & 7));
         int k = 7 - (sx & 7);
         int c = (a[0] >> k & 1) | (a[0] >> (k + 8) & 1) << 1 | (a[8] >> k & 1) << 2 | (a[8] >> (k + 8) & 1) << 3;
         uint32_t &d = px[(oy + y) * tw + ox + x];
@@ -1417,13 +1540,13 @@ void Renderer::DrawCloak(const Shader &then) {
   glColorMaski(1, GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
   glBindVertexArray(spr_vao_), glDrawArrays(GL_TRIANGLES, spr_count_ - cloak_count_, cloak_count_);
   glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  then.Use(), BindTex(1, sprite_tex_), BindTex(0, map_.tex());
+  then.Use(), BindTex(1, sprite_tex_), BindTex(0, ground_.map.tex());
 }
 
 void Renderer::DrawGeometry(const Shader &sh) {
   sh.Set("uMap", 0), sh.Set("uSprites", 1), sh.Set("uStretch", kStretch);
-  BindTex(1, sprite_tex_), BindTex(0, map_.tex());
-  glBindVertexArray(map_vao_);
+  BindTex(1, sprite_tex_), BindTex(0, ground_.map.tex());
+  glBindVertexArray(ground_.vao);
   // Only the map rows around the camera; rows further up and down are never on screen.
   GLint first[Terrain::kLayers];
   GLsizei count[Terrain::kLayers];
@@ -1435,6 +1558,7 @@ void Renderer::DrawGeometry(const Shader &sh) {
   if (!room) {
     const bool open = &sh == scene_sh_ && reveal_ > 0;
     if (open) glEnable(GL_STENCIL_TEST), glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE), glStencilFunc(GL_ALWAYS, 1, 7), sh.Set("uFront", 1.0f);
+    if (fades_) sh.Set("uShare", std::max(new_share_, 0.001f));
     if (terrain_.woods()) {  // the nearest trees first: then nothing is worked out for what they hide
       std::vector<GLint> from;
       std::vector<GLsizei> many;
@@ -1443,6 +1567,7 @@ void Renderer::DrawGeometry(const Shader &sh) {
       count[2] = 0;
     }
     glMultiDrawArrays(GL_TRIANGLES, first, count, Terrain::kLayers);
+    if (fades_) DrawFading(sh);
     DrawSprites(&sh == scene_sh_);
     if (&sh == scene_sh_) DrawCloak(sh);
     if (open) DrawFront(sh, first, count), glDisable(GL_STENCIL_TEST);
@@ -1467,7 +1592,7 @@ void Renderer::DrawGeometry(const Shader &sh) {
   // Around Link they are nearly gone.
   sh.Set("uSouth", 1.0f), sh.Set("uGlass", 1.0f), sh.Set("uWallTop", terrain_.wall_top()), glStencilFunc(GL_EQUAL, 2, 5);
   glEnablei(GL_BLEND, 0), glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-  glBindVertexArray(map_vao_), glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
+  glBindVertexArray(ground_.vao), glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
   sh.Set("uGlass", 0.6f), glStencilFunc(GL_EQUAL, 6, 5);
   glMultiDrawArrays(GL_TRIANGLES, first, count, 2);
   // Last the pattern around the room: over them, but one can see through it.
@@ -1492,12 +1617,23 @@ void Renderer::DrawGeometry(const Shader &sh) {
   sh.Set("uSouth", 0.0f), glDisable(GL_STENCIL_TEST);
 }
 
+// The ground of the area he has left, in all pixels that the new one has left out.
+void Renderer::DrawFading(const Shader &sh) {
+  GLint first[Terrain::kLayers];
+  GLsizei count[Terrain::kLayers];
+  for (int i = 0; i < Terrain::kLayers; i++) fades_->terrain.Rows(i, view_top_, view_bottom_, &first[i], &count[i]);
+  sh.Set("uShare", -std::max(new_share_, 0.001f)), sh.Set("uLevel", fades_level_), BindTex(0, fades_->map.tex());
+  glBindVertexArray(fades_->vao), glMultiDrawArrays(GL_TRIANGLES, first, count, Terrain::kLayers);
+  sh.Set("uShare", 0.0f), sh.Set("uLevel", 0.0f), BindTex(0, ground_.map.tex());
+  glBindVertexArray(ground_.vao);
+}
+
 // What hides Link, drawn over everything else. In the window one sees through it, but only where there is something behind.
 void Renderer::DrawFront(const Shader &sh, const GLint *first, const GLsizei *count) {
-  glBindVertexArray(map_vao_);
+  glBindVertexArray(ground_.vao);
   auto draw = [&](float front) {
     sh.Set("uFront", front), glMultiDrawArrays(GL_TRIANGLES, first, count, Terrain::kLayers);
-    if (crown_count_) glBindVertexArray(spr_vao_), glDrawArrays(GL_TRIANGLES, crown_first_, crown_count_), glBindVertexArray(map_vao_);
+    if (crown_count_) glBindVertexArray(spr_vao_), glDrawArrays(GL_TRIANGLES, crown_first_, crown_count_), glBindVertexArray(ground_.vao);
   };
   glStencilFunc(GL_ALWAYS, 0, 7), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP), glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
   draw(3);  // only the depth, so that the nearest one counts
@@ -1543,7 +1679,7 @@ void Renderer::LookForLink(const Shader &sh) {
 // floating pollen
 // Every drop falls down to the ground at a place of its own and splashes there. On water it leaves a ring.
 void Renderer::DrawRain(const Mat4 &vp, const Vec3 &at, float time, int rw, int rh) {
-  const int kDrops = 1360;
+  const int kDrops = (int)(1360 * rain_share_);
   const float kWide = 620, kLong = 580, kHigh = 170, kSpeed = 430, kSlant = 0.22f, kSplash = 0.16f;
   const float px = std::max(std::round(rh / (2 * kTanHalfFov * kDistance)), 1.0f);  // like the pixels of the figures
   std::vector<float> out;
@@ -1685,7 +1821,7 @@ void Renderer::DrawWarp(const Hd2dScene &s, int rw, int rh, const float (&ring)[
   glDrawBuffers(2, bufs), glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_);
   // Link stands still in all of this. His pieces in front come last.
   scene_sh_->Use(), scene_sh_->Set("uSouth", 0.0f), scene_sh_->Set("uFront", 0.0f);
-  BindTex(3, cover_tex_), BindTex(2, shadow_tex_), BindTex(1, sprite_tex_), BindTex(0, map_.tex());
+  BindTex(3, cover_tex_), BindTex(2, shadow_tex_), BindTex(1, sprite_tex_), BindTex(0, ground_.map.tex());
   glBindVertexArray(spr_vao_);
   for (size_t i = link_first_.size(); i-- > 0;) glDrawArrays(GL_TRIANGLES, link_first_[i], link_count_[i]);
 }
@@ -1718,6 +1854,7 @@ GLuint Renderer::PostEffects(int rw, int rh, float aspect, float link_z) {
 }
 
 bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int width, int height) {
+  g_seamless_wanted = enabled_ && g_hd2d_prefs.seamless;  // the original picture can only show the loaded area
   auto now = std::chrono::steady_clock::now();
   if (g_hd2d_dev_tick >= 0) now = start_ + std::chrono::microseconds((long long)g_hd2d_dev_tick * 1000000 / 60);  // a film: every picture is 1/60 s
   float dt = std::min(std::chrono::duration<float>(now - last_).count(), 0.1f);
@@ -1779,23 +1916,24 @@ bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int 
     terrain_version_ = s.map_version;
     std::vector<std::pair<int, int>> changed;
     if (!turned && !getenv("FULL") && terrain_.Clear(s, &changed)) {
-      glBindBuffer(GL_ARRAY_BUFFER, map_vbo_);
+      glBindBuffer(GL_ARRAY_BUFFER, ground_.vbo);
       for (const auto &c : changed) glBufferSubData(GL_ARRAY_BUFFER, c.first * sizeof(Vertex), (c.second - c.first) * sizeof(Vertex), terrain_.vertices().data() + c.first);
     } else {
     // Another area counts its heights from another level. Nobody shall see that.
     float before = terrain_.GroundAt(s.focus_x, s.focus_y, s.below);
-    terrain_.SetLeafPitch(pitch);
-    terrain_.Build(s);
+    fades_ = turned ? nullptr : ahead_.Take(s, ground_, pitch), new_share_ = 0;
+    if (!fades_) ahead_.Wait(), terrain_.SetLeafPitch(pitch), terrain_.Build(s), ground_.sent = 0, ground_.Send();
     before = terrain_.GroundAt(s.focus_x, s.focus_y, s.below) - before;
-    smooth_ground_ += before, link_h_ += before;
-    const auto &v = terrain_.vertices();
-    glBindBuffer(GL_ARRAY_BUFFER, map_vbo_);
-    glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(Vertex), v.data(), GL_DYNAMIC_DRAW);
+    smooth_ground_ += before, link_h_ += before, fades_level_ = before;
+    if (!s.open_world) fades_ = nullptr;
     }
   }
+  new_share_ += std::min(dt, 0.05f) / 0.45f;
+  if (new_share_ >= 1 || !s.open_world || instant_) fades_ = nullptr;
+  if (s.open_world && !in_land_) ahead_.Work(s, pitch, fades_);
   in_mouth_ = s.in_mouth, warp_ = s.warp, nowhere_ = s.nowhere;
-  map_.Update(s, terrain_.spare(), terrain_.painted());  // after the terrain, which knows the spare cells
-  map_.Flow(s, time);
+  ground_.map.Update(s, terrain_.spare(), terrain_.painted());  // after the terrain, which knows the spare cells
+  ground_.map.Flow(s, time);
   UploadHud(s);
   if (s.cover_on || s.cover_behind) UploadCover(s);
 
@@ -1823,6 +1961,7 @@ bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int 
   // Inside there is nothing to hide around a room, the camera follows the game's.
   const float m = s.indoors || getenv("OPEN") ? -4000 : kHd2dMargin * 8;
   float area[4] = { s.x0 + m, s.y0 + m, s.x0 + s.w * 8 - m, s.y0 + s.h * 8 - m };
+  if (s.open_world && m > 0) area[0] = area[1] = 0, area[2] = area[3] = 4096;  // only the world has an end
   if (s.grove && m > 0) area[0] -= 72, area[1] -= 92, area[3] += 14, area[2] = s.x0 + m + 256 + 72;
   if (s.falls && m > 0) area[1] -= 100;  // the king of the Zoras comes up at the very edge
   bool jump = !have_window_ || area[0] > window_[2] + 32 || area[2] < window_[0] - 32 || area[1] > window_[3] + 32 || area[3] < window_[1] - 32;
@@ -2003,7 +2142,7 @@ bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int 
   glBindFramebuffer(GL_FRAMEBUFFER, scene_fbo_), glViewport(0, 0, rw, rh);
   float clear_color[4] = { 0, 0, 0, 1 };
   if (terrain_.Abyss() >= 0) {  // the chasm of Death Mountain has no lower end
-    const uint32_t deep = map_.CellColour(terrain_.Abyss());
+    const uint32_t deep = ground_.map.CellColour(terrain_.Abyss());
     for (int k = 0; k < 3; k++) clear_color[k] = std::pow((deep >> (8 * k) & 255) / 255.0f, 2.2f);
   }
   if (s.nowhere) for (int k = 0; k < 3; k++) clear_color[k] = std::pow(s.nowhere_colour[k], 2.2f);
@@ -2030,7 +2169,7 @@ bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int 
   scene_sh_->Set("uRefine", g_hd2d_prefs.refine);
   scene_sh_->Set("uFilters", filters_ ? 1.0f : 0.0f), scene_sh_->Set("uArea", shown);
   scene_sh_->Set("uShadow", 2), BindTex(2, shadow_tex_);
-  scene_sh_->Set("uCover", 3), scene_sh_->Set("uCoverAt", (float)s.cover_x, (float)s.cover_y);
+  scene_sh_->Set("uCover", 3);
   // Our own fog takes the place of the drawn one. Without the effects that one is back.
   const bool at_once = getenv("INSTANT") || s.white >= 1;  // nobody sees it
   const bool own_fog = effects_on_ && (s.mood == kHd2dMood_WoodsFog || s.mood == kHd2dMood_Skull || s.mood >= kHd2dMood_GroveFog);  // in the flash of the sword it is still there
@@ -2039,30 +2178,35 @@ bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int 
   gloom_ = at_once ? dusk : gloom_ < dusk ? std::min(gloom_ + std::min(dt, 0.05f) * 0.8f, dusk) : std::max(gloom_ - std::min(dt, 0.05f) * 3.0f, dusk);
   scene_sh_->Set("uGloom", gloom_);
   const float peak = !effects_on_ ? 0 : s.mood == kHd2dMood_Peak ? 1.0f : s.mood == kHd2dMood_DarkPeak ? -1.0f : 0;
-  peak_ = at_once || peak * peak_ < 0 || !peak ? peak : peak_ + (peak > 0 ? 1 : -1) * std::min(std::min(dt, 0.05f) * 0.8f, std::fabs(peak - peak_));
+  auto toward = [&](float now, float to) { return now + std::min(std::max(to - now, -std::min(dt, 0.05f) * 1.6f), std::min(dt, 0.05f) * 0.8f); };
+  const bool slowly = s.open_world && !at_once;
+  peak_ = slowly ? toward(peak_, peak) : at_once || peak * peak_ < 0 || !peak ? peak : peak_ + (peak > 0 ? 1 : -1) * std::min(std::min(dt, 0.05f) * 0.8f, std::fabs(peak - peak_));
   const float climate = !effects_on_ ? 0 : s.mood == kHd2dMood_Desert ? 1.0f : s.mood == kHd2dMood_Swamp ? -1.0f : 0;
-  air_ = at_once || climate * air_ < 0 || !climate ? climate : air_ + (climate > 0 ? 1 : -1) * std::min(std::min(dt, 0.05f) * 0.8f, std::fabs(climate - air_));
+  air_ = slowly ? toward(air_, climate) : at_once || climate * air_ < 0 || !climate ? climate : air_ + (climate > 0 ? 1 : -1) * std::min(std::min(dt, 0.05f) * 0.8f, std::fabs(climate - air_));
   const float wet = effects_on_ && s.mood == kHd2dMood_Meadow ? 1.0f : 0;
-  meadow_ = at_once || !wet ? wet : std::min(meadow_ + std::min(dt, 0.05f) * 0.8f, wet);
+  meadow_ = slowly ? toward(meadow_, wet) : at_once || !wet ? wet : std::min(meadow_ + std::min(dt, 0.05f) * 0.8f, wet);
   scene_sh_->Set("uMeadow", meadow_), scene_sh_->Set("uAir", air_), scene_sh_->Set("uGust", Effects::Gust(time));
   scene_sh_->Set("uPeak", peak_), scene_sh_->Set("uFlash", peak_ < 0 ? Effects::Flash(time) * -peak_ : 0.0f);
-  const bool dark_land = effects_on_ && s.mood >= kHd2dMood_Skull && s.mood <= kHd2dMood_Dark;
-  if (dark_land && realm_ != s.mood) realm_ = s.mood, realm_mix_ = 0;
+  const bool dark_land = effects_on_ && s.mood >= kHd2dMood_Skull && s.mood <= kHd2dMood_Dark, realm_leaves = slowly && realm_mix_ > 0 && realm_ != s.mood;
+  if (dark_land && !realm_leaves && realm_ != s.mood) realm_ = s.mood, realm_mix_ = 0;
   const float cast = !dark_land ? 0 : s.mood == kHd2dMood_Mire && !s.rain ? 0.45f : 1.0f;  // it clears up when the rain is over
-  realm_mix_ = at_once || !dark_land ? cast : realm_mix_ < cast ? std::min(realm_mix_ + std::min(dt, 0.05f) * 0.8f, cast) : std::max(realm_mix_ - std::min(dt, 0.05f) * 0.3f, cast);
-  scene_sh_->Set("uRealm", dark_land ? (float)(realm_ - kHd2dMood_Skull + 1) : 0.0f), scene_sh_->Set("uRealmMix", realm_mix_);
+  realm_mix_ = realm_leaves ? std::max(realm_mix_ - std::min(dt, 0.05f) * 2.0f, 0.0f) : at_once || !dark_land ? cast : realm_mix_ < cast ? std::min(realm_mix_ + std::min(dt, 0.05f) * 0.8f, cast) : std::max(realm_mix_ - std::min(dt, 0.05f) * 0.3f, cast);
+  scene_sh_->Set("uRealm", dark_land || realm_leaves ? (float)(realm_ - kHd2dMood_Skull + 1) : 0.0f), scene_sh_->Set("uRealmMix", realm_mix_);
   if (dark_land && s.mood == kHd2dMood_Pyramid) scene_sh_->Set("uFlash", Effects::Flash(time));
-  scene_sh_->Set("uCoverMix", !s.cover_on || own_fog ? 0.0f : s.cover_dark ? -1.0f : s.cover_half ? 0.5f : 1.0f), scene_sh_->Set("uCoverFigures", s.cover_figures ? 1.0f : 0.0f);
+  const uint32_t fixed = Rgba(s.cover_fixed);
+  const bool covers = s.cover_on && !own_fog;
+  cover_share_ = slowly ? toward(cover_share_, covers) : covers, rain_share_ = slowly ? toward(rain_share_, s.rain) : s.rain;
+  if (covers || !cover_share_) cover_ = { !covers ? 0.0f : s.cover_dark ? -1.0f : s.cover_half ? 0.5f : 1.0f, (float)s.cover_x, (float)s.cover_y, { (fixed & 255) / 255.0f, (fixed >> 8 & 255) / 255.0f, (fixed >> 16 & 255) / 255.0f }, s.cover_figures != 0 };
+  scene_sh_->Set("uCoverMix", cover_.mix), scene_sh_->Set("uCoverShare", cover_share_), scene_sh_->Set("uCoverFigures", cover_.figures ? 1.0f : 0.0f);
+  scene_sh_->Set("uCoverAt", cover_.x, cover_.y), scene_sh_->Set("uRain", rain_share_);
   if (!effects_on_ || terrain_.indoors()) wet_ = 0;
   else wet_ = !s.rain ? std::max(wet_ - std::min(dt, 0.05f) / 40, 0.0f) : at_once ? 1.0f : std::min(wet_ + std::min(dt, 0.05f) / 6, 1.0f);
   scene_sh_->Set("uWet", wet_);
-  scene_sh_->Set("uRain", s.rain ? 1.0f : 0.0f);
   scene_sh_->Set("uNight", Vec3{ s.night[0], s.night[1], s.night[2] });
   scene_sh_->Set("uCoverBehind", s.cover_behind ? 1.0f : 0.0f);
-  const uint32_t fixed = Rgba(s.cover_fixed);
-  scene_sh_->Set("uCoverFixed", Vec3{ (fixed & 255) / 255.0f, (fixed >> 8 & 255) / 255.0f, (fixed >> 16 & 255) / 255.0f });
+  scene_sh_->Set("uCoverFixed", Vec3{ cover_.fixed[0], cover_.fixed[1], cover_.fixed[2] });
   scene_sh_->Set("uDark", !s.dark || !terrain_.indoors() ? 0.0f : s.lamp ? 2.0f : 1.0f);
-  BindTex(3, s.cover_on || s.cover_behind ? cover_tex_ : map_.tex());
+  BindTex(3, s.cover_on || s.cover_behind || cover_share_ > 0 ? cover_tex_ : ground_.map.tex());
   {
     const Vec3 p{ s.focus_x, (ground + 10) * kStretch, s.focus_y + ground };
     const float w = Dot(p - eye, fwd), px = vp.m[0] * p.x + vp.m[4] * p.y + vp.m[8] * p.z + vp.m[12], py = vp.m[1] * p.x + vp.m[5] * p.y + vp.m[9] * p.z + vp.m[13];
@@ -2088,7 +2232,7 @@ bool Renderer::Draw(GLuint flat_tex, int flat_w, int flat_h, GLuint target, int 
     glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE), glDisable(GL_BLEND), glDepthMask(GL_TRUE);
   }
   if (effects_on_ && !s.nowhere) DrawMirror(vp, eye, fwd, time, rw, rh);
-  if (s.rain) DrawRain(vp, at, time, rw, rh);
+  if (rain_share_ > 0) DrawRain(vp, at, time, rw, rh);
   else if (filters_ && !s.dark && !s.nowhere) DrawMotes(vp, at, time, rh);
   if (s.falls) DrawSpray(s, vp, time, rw, rh);
   const Vec3 tint{ std::pow(day_.tint[0], 2.2f), std::pow(day_.tint[1], 2.2f), std::pow(day_.tint[2], 2.2f) };
@@ -2261,6 +2405,56 @@ extern "C" void Hd2d_ToggleEffects(void) { hd2d::g_renderer.ToggleEffects(); }
 extern "C" bool Hd2d_IsOn(int what) { return what == 3 ? Hd2d_FpsOn() : hd2d::g_renderer.IsOn(what); }
 extern "C" void Hd2d_Switch(int what) {
   if (what == 0) Hd2d_Toggle(); else if (what == 1) Hd2d_ToggleFilters(); else if (what == 2) Hd2d_ToggleEffects(); else Hd2d_ToggleFps();
+}
+
+// For checks: builds all areas of a world and compares their ground where two of them know the same place. It should not
+// matter from which side it is seen, else it changes when Link steps over the border.
+extern "C" void Hd2dDev_Seams(int half) {
+  using namespace hd2d;
+  std::unique_ptr<Hd2dScene> s(new Hd2dScene());
+  std::vector<std::unique_ptr<Terrain>> all(64);
+  auto of = [](int x, int y) { return Seamless_AreaAt(x, y); };
+  for (int a = 0; a < 64; a++) {
+    if (of((a & 7) * 512, (a >> 3) * 512) != a) continue;
+    Hd2dScene_CaptureAhead(s.get(), a);
+    all[a].reset(new Terrain());
+    all[a]->SetLeafPitch(41 * 3.14159f / 180), all[a]->Build(*s);
+  }
+  int places = 0, off = 0;
+  for (int k = 0; k < 2; k++)
+    for (int line = 64; line < 512; line += 64) {  // all places where he can cross
+      int first = -1, seen = 0, worst = 0, worst_at = 0;
+      float most = 0;
+      for (int at = 0; at <= 512; at++) {
+        int a = -1, b = -1, bad = 0, n = 0;
+        float far = 0;
+        if (at < 512) {
+          const int x = k ? at : line, y = k ? line : at;
+          a = of(x * 8 - !k, y * 8 - k), b = of(x * 8, y * 8);
+          auto free = [&](int px, int py) { const uint8_t t = Overworld_GetTileAttributeAtLocation(px, py * 8); return t == 0 || t == 0x48 || t == 0x40; };
+          bool open = a >= 0 && b >= 0 && a != b;
+          for (int step = -2; step < 2 && open; step++) open = k ? free(x, y + step) && free(std::min(x + 1, 511), y + step) : free(x + step, y) && free(x + step, std::min(y + 1, 511));
+          if (open) {
+            const float d = all[b]->GroundAt(x * 8, y * 8) - all[a]->GroundAt(x * 8, y * 8);
+            for (int v = std::max(y - 25, 0); v < std::min(y + 14, 512); v++)
+              for (int u = std::max(x - 26, 0); u < std::min(x + 27, 512); u++) {
+                const float e = std::fabs(all[b]->GroundAt(u * 8 + 4, v * 8 + 4) - all[a]->GroundAt(u * 8 + 4, v * 8 + 4) - d);
+                n++, bad += e > 4, far = std::max(far, e);
+              }
+            places++, off += bad > 0;
+          }
+        }
+        if (n) {
+          if (first < 0) first = at, worst = 0, most = 0;
+          seen = a << 8 | b, most = std::max(most, far);
+          if (bad >= worst) worst = bad, worst_at = at;
+        } else if (first >= 0) {
+          if (worst) printf("%02x|%02x %s cells %d,%d to %d: %d of 2067 cells differ at %d, up to %.0f\n", half | seen >> 8, half | (seen & 255), k ? "south" : "east", k ? first : line, k ? line : first, at - 1, worst, worst_at, most);
+          first = -1;
+        }
+      }
+    }
+  printf("%d of %d places have differences\n", off, places);
 }
 
 // For checks: notes every full Build and what has changed since the last one. Needs no picture.

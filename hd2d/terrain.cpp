@@ -594,7 +594,7 @@ void Terrain::SolveGround(const Hd2dScene &s) {
     if (d.x1 >= 0) decks_.push_back(d);
   }
   // Set by hand to be nothing but rock.
-  const int corner = from_[I(kHd2dMargin, kHd2dMargin)];
+  const int corner = s.open_world ? -1 : from_[I(kHd2dMargin, kHd2dMargin)];  // there one sees what is behind
   auto behind = [&](int from) {
     for (const Behind &b : kBehind)
       if (corner == b.area_y * 512 + b.area_x && from % 512 >= b.x0 && from % 512 <= b.x1 && from / 512 >= b.y0 && from / 512 <= b.y1) return true;
@@ -751,6 +751,7 @@ void Terrain::SolveGround(const Hd2dScene &s) {
   // Outside of the area its border is only repeated, which must not add up to mountains.
   auto trust = [&](int i) {
     int x = i % w_, y = i / w_;
+    if (s.open_world) return from_[i] < 0 ? 0.05f : 1.0f;
     return x < kHd2dMargin || y < kHd2dMargin || x >= w_ - kHd2dMargin || y >= h_ - kHd2dMargin ? 0.05f : 1.0f;
   };
   for (int x = 0; x < w_; x++) {
@@ -1075,9 +1076,10 @@ void Terrain::SolveGround(const Hd2dScene &s) {
   }
   // The camera never looks beyond the area. A wall at its left or right border that has its
   // foot inside climbs up to the border, whatever lies on the other side.
+  // All of that is not true for the open overworld, where the rock goes on as it is drawn.
   std::vector<std::pair<int, float>> risen;
   std::vector<uint8_t> closed(h_ * 2, 0);  // rows where nothing beyond the left, the right border counts
-  for (int side = 0; side < 2; side++) {
+  for (int side = 0; side < 2 && !s.open_world; side++) {
     const int d = side ? -1 : 1, edge = side ? w_ - 1 - kHd2dMargin : (int)kHd2dMargin;
     auto wall = [&](int x, int y) {
       int i = I(x, y);
@@ -1102,7 +1104,7 @@ void Terrain::SolveGround(const Hd2dScene &s) {
     }
   }
   // Whatever rock reaches the left or right border ends there: nobody ever sees how it goes on.
-  for (int y = kHd2dMargin; y < h_ - kHd2dMargin; y++) {
+  for (int y = kHd2dMargin; y < h_ - kHd2dMargin && !s.open_world; y++) {
     const int l = I(kHd2dMargin, y), r = I(w_ - 1 - kHd2dMargin, y);
     if (!known[l] && deck_[l] < 0) closed[y] = 1;
     if (!known[r] && deck_[r] < 0) closed[h_ + y] = 1;
@@ -4999,7 +5001,7 @@ void Terrain::FindSideWalls(const Hd2dScene &s) {
   std::map<std::array<int, 4>, int> known;  // wall, colours, look, eaves -> its place
   int first = 0, used = 0;
   for (int i = 0; i < w_ * h_; i++) {
-    if (!raised_[i] || face_row_[i] != i / w_ || i < 2 * w_ || face_count_[i] != 3 || kind_[i - 3 * w_] != kRoof) continue;
+    if (!raised_[i] || face_row_[i] != i / w_ || i < 3 * w_ || face_count_[i] != 3 || kind_[i - 3 * w_] != kRoof) continue;
     const int t = s.words[i] & 0x3ff, wall = among(t, kPlaster) ? 0 : among(t, kBricks) ? 1 : among(t, kStones) ? 2 : -1;
     if (wall < 0) continue;
     // The end of the eaves is bevelled as well, the cell beside it is not.
@@ -5326,6 +5328,12 @@ bool Terrain::Clear(const Hd2dScene &s, std::vector<std::pair<int, int>> *change
   return true;
 }
 
+bool Terrain::Same(const Hd2dScene &s) const {
+  const size_t n = (size_t)w_ * h_;
+  return BuiltFor(s.x0, s.y0, s.w, s.dark_world) && !s.indoors && !s.grove && !s.falls && !falls_ && seen_words_.size() == n &&
+         std::equal(seen_words_.begin(), seen_words_.end(), s.words) && std::equal(seen_attr_.begin(), seen_attr_.end(), s.attr) && std::equal(seen_look_.begin(), seen_look_.end(), s.look);
+}
+
 void Terrain::Build(const Hd2dScene &s) {
   w_ = s.w, h_ = s.h, x0_ = s.x0, y0_ = s.y0, dark_ = s.dark_world != 0, falls_ = s.falls;
   feet_.clear();
@@ -5338,6 +5346,7 @@ void Terrain::Build(const Hd2dScene &s) {
     seen_rooms_.assign(rooms, rooms + sizeof(Hd2dRoom) * s.num_rooms);
     return BuildRoom(s);
   }
+  seen_look_.assign(s.look, s.look + n);
   litter_.assign(n, 0);
   if (s.grove) return grass_.assign(n, 0), seen_words_.clear(), BuildGrove(s);
   grass_.assign(n, 0), blades_.assign(n, 0), stone_at_.assign(n, -1), stone_first_.assign(n, -1), stone_end_.assign(n, -1), floor_first_.assign(n, -1);
@@ -5346,7 +5355,7 @@ void Terrain::Build(const Hd2dScene &s) {
     if (s.attr[i] == 0x40 && (s.words[i] & 0x3ee) == 0x18c) grass_[i] = 1 + (s.words[i] & 1) + (s.words[i] >> 3 & 2);
   Classify(s);
   SolveGround(s);
-  RaiseBorderWall();
+  if (!s.open_world) RaiseBorderWall();
   FindBanks(s);
   FindSlabs(s);
   BuildPyramid(s);

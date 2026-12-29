@@ -12,17 +12,25 @@ namespace hd2d {
   "  if (any(lessThan(s.xy, vec2(0))) || any(greaterThan(s.xy, vec2(1)))) return -1.0;\n" \
   "  return texture(uKeyShadow, vec4(s.xy, float(i), s.z));\n" \
   "}\n"
+// While the ground of one area takes the place of another both are drawn, each pixel belongs to one of them. uShare: above 0 the
+// part of the new one, below 0 the old one leaves that part out. uLevel: how much lower the old one counts its heights.
+#define HD2D_SHARE_GLSL \
+  "uniform float uShare;\n" \
+  "float grain() { return fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))); }\n" \
+  "bool otherGround() { return uShare > 0.0 ? grain() >= uShare : grain() < -uShare; }\n"
 static const char kShadowVs[] = R"(#version 330 core
-layout(location=0) in vec3 aPos; layout(location=1) in vec2 aUv; layout(location=3) in float aMat; layout(location=4) in float aLean;
-uniform mat4 uLight; uniform float uStretch;
+layout(location=0) in vec3 aPlace; layout(location=1) in vec2 aUv; layout(location=3) in float aMat; layout(location=4) in float aLean;
+uniform mat4 uLight; uniform float uStretch, uLevel;
 out vec2 uv, spot; flat out float mat, card;
-void main() { spot = vec2(aPos.x, aPos.z - aPos.y); uv = aUv; mat = aMat < -4.0 ? 1.0 : aMat; card = aLean < 0.0 ? 1.0 : 0.0; gl_Position = uLight * vec4(aPos.x, aPos.y * uStretch, aPos.z, 1);
+void main() { vec3 aPos = aPlace + vec3(0, uLevel, uLevel); spot = vec2(aPos.x, aPos.z - aPos.y); uv = aUv; mat = aMat < -4.0 ? 1.0 : aMat; card = aLean < 0.0 ? 1.0 : 0.0; gl_Position = uLight * vec4(aPos.x, aPos.y * uStretch, aPos.z, 1);
   if ((aMat > 1.2 && aMat < 1.3) || (aMat > 1.35 && aMat < 1.45)) gl_Position = vec4(2, 2, 2, 1); }  // the shadows of single blades would only flicker
 )";
 static const char kShadowFs[] = R"(#version 330 core
+)" HD2D_SHARE_GLSL R"(
 in vec2 uv, spot; flat in float mat, card;
 uniform sampler2D uMap, uSprites; uniform vec3 uGrass; uniform vec4 uArea; uniform float uDotted;  // 1: figures have a round spot below them instead
 void main() {
+  if (otherGround()) discard;
   if (any(lessThan(spot, uArea.xy)) || any(greaterThan(spot, uArea.zw)) || (mat > 0.14 && mat < 0.18)) discard;
   if (mat > 0.5 && mat < 1.5) {
     vec4 t = texture(uMap, uv / vec2(textureSize(uMap, 0)));
@@ -35,12 +43,13 @@ void main() {
 )";
 
 static const char kSceneVs[] = R"(#version 330 core
-layout(location=0) in vec3 aPos; layout(location=1) in vec2 aUv; layout(location=2) in vec3 aNormal; layout(location=3) in float aMat;
+layout(location=0) in vec3 aPlace; layout(location=1) in vec2 aUv; layout(location=2) in vec3 aNormal; layout(location=3) in float aMat;
 layout(location=4) in float aLean; layout(location=5) in vec4 aLimit;
-uniform mat4 uViewProj, uLight, uView; uniform float uStretch, uLean, uTall, uSouth, uRoom, uNudge; uniform vec3 uEye, uSunDir;
+uniform mat4 uViewProj, uLight, uView; uniform float uStretch, uLean, uTall, uSouth, uRoom, uNudge, uLevel; uniform vec3 uEye, uSunDir;
 uniform float uTime; uniform vec3 uLinkAt;
 flat out vec4 limit; flat out float card; out vec3 world; out vec2 uv, spot; out vec3 normal; flat out float mat; out vec4 lightPos; out float viewZ;
 void main() {
+  vec3 aPos = aPlace + vec3(0, uLevel, uLevel);
   world = vec3(aPos.x, aPos.y * uStretch, aPos.z);
   uv = aUv; mat = aMat < -4.0 ? 1.1 : max(aMat, 0.0);  // below -4: leaves painted on a surface, with holes
   vec3 still = world;
@@ -94,7 +103,7 @@ void main() {
 }
 )";
 static const char kSceneFs[] = R"(#version 330 core
-)" HD2D_REFINE_GLSL R"(
+)" HD2D_REFINE_GLSL HD2D_SHARE_GLSL R"(
 in vec3 world; in vec2 uv, spot; in vec3 normal; flat in float mat; flat in vec4 limit; flat in float card; in vec4 lightPos; in float viewZ;
 layout(location=0) out vec4 color; layout(location=1) out vec4 aux;
 uniform sampler2D uMap, uSprites; uniform sampler2DShadow uShadow;
@@ -123,7 +132,7 @@ uniform int uDots; uniform vec4 uDot[24];  // inside: the round shadows below th
 uniform vec4 uCast[12]; uniform float uCastTop;  // figures: feet (x, height, z); their outlines lie from that row of uSprites on, 4 x 3 of them
 )" HD2D_KEYS_GLSL R"(
 uniform int uKeyCasts[4]; uniform vec4 uWave[4], uScorch[12]; uniform int uScorches, uWaves; uniform vec3 uWaveColour[4]; uniform vec4 uBurnt;  // rings of light that run outwards, ground that still glows
-uniform sampler2D uCover; uniform vec2 uCoverAt; uniform float uCoverMix, uCoverFigures, uCoverBehind, uRain; uniform vec3 uCoverFixed, uNight;  // leaf shadows, fog, rain
+uniform sampler2D uCover; uniform vec2 uCoverAt; uniform float uCoverMix, uCoverFigures, uCoverBehind, uRain, uCoverShare; uniform vec3 uCoverFixed, uNight;  // leaf shadows, fog, rain
 
 vec2 uvX, uvY; vec3 lightX, lightY, worldX, worldY;  // taken before anything is discarded: afterwards they are wrong at the edges of holes
 float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
@@ -279,6 +288,7 @@ float shadow() {
 }
 void main() {
   uvX = dFdx(uv), uvY = dFdy(uv), lightX = dFdx(lightPos.xyz), lightY = dFdy(lightPos.xyz), worldX = dFdx(world), worldY = dFdy(world);
+  if (otherGround()) discard;
   float inside = 1.0, away = smoothstep(0.55, 1.0, distance(gl_FragCoord.xy, uWindow.xy) / uWindow.z);
   if (uFront > 0.5) {
     bool solid = mat < 0.01 || (mat > 0.03 && mat < 0.14) || (mat > 0.26 && mat < 1.2) || (mat > 1.3 && mat < 1.5) || mat > 2.3;  // not the high grass
@@ -375,13 +385,13 @@ void main() {
   }
   bool lamplit = uDark > 1.5;   // no sun gets in here
   if (lamplit && alpha < 1.0 && uLinkAt.z + uLinkAt.y - 8.0 < world.z && away < 0.5) discard;  // nothing dims Link
-  if (uRain > 0.5) t.rgb = min(t.rgb * (uCoverMix < 0.9 ? vec3(0.76, 0.83, 0.90) : vec3(1.20, 1.28, 1.36)), vec3(1));  // dull light, and lightning
+  if (uRain > 0.0) t.rgb = min(t.rgb * mix(vec3(1), uCoverMix < 0.9 ? vec3(0.76, 0.83, 0.90) : vec3(1.20, 1.28, 1.36), uRain), vec3(1));  // dull light, and lightning
   else if (uCoverMix != 0.0 && !(lid && uCoverMix > 0.0) && (uCoverFigures > 0.5 || mat < 1.5 || mat > 2.1)) {
     // Mixed like the console does it, over the place of the drawing. So it lies on trees as well.
     vec4 over = texelFetch(uCover, ivec2(floor(spot + 0.01) + uCoverAt) & 511, 0);
-    if (uCoverMix < 0.0) t.rgb = max(t.rgb - (over.a > 0.5 ? over.rgb : uCoverFixed), vec3(0));  // the dark around the light of the lamp
+    if (uCoverMix < 0.0) t.rgb = max(t.rgb - (over.a > 0.5 ? over.rgb : uCoverFixed) * uCoverShare, vec3(0));  // the dark around the light of the lamp
     else if (over.a > 0.5 && !(over.a < 0.9 && mat > 0.1 && mat < 0.28)) {  // no water on the rock around a room
-      t.rgb = min((t.rgb + over.rgb) * uCoverMix, vec3(1));
+      t.rgb = mix(t.rgb, min((t.rgb + over.rgb) * uCoverMix, vec3(1)), uCoverShare);
       if (over.a < 0.9 && !(mat > 0.1 && mat < 0.28)) pool = true, surface = spot;  // deep water in a palace
     }
   }

@@ -17,6 +17,7 @@
 #include "src/misc.h"
 #include "snes/dma.h"
 #include "hd2d/drama.h"
+#include "hd2d/seamless.h"
 
 // ---------------------------------------------------------------- entities --
 #include "src/player.h"
@@ -218,6 +219,7 @@ static void CaptureMap(Hd2dScene *s) {
   int w = n16 * 2 + kHd2dMargin * 2;
   bool special = overworld_screen_index >= 0x80;
   int half = overworld_screen_index & 0x40;
+  const bool open = Seamless_On(), was_open = s->open_world;
   const uint16 *map8 = GetMap16toMap8Table();
   const uint8 *attrs = GetMap8toTileAttr();
   // The shape of the clearing is made from its drawing, so it has to wait for its tiles.
@@ -270,7 +272,9 @@ static void CaptureMap(Hd2dScene *s) {
         int s2 = (wy >> 5) << 3 | wx >> 5;
         if (looks[s2] < 0) looks[s2] = LookOf(half | s2);
         looks_like = looks[s2];
-        t16 = WorldScreen(half | s2)[(wy & 31) * 32 + (wx & 31)];
+        const int head = HeadOf(s2);
+        if (open) t16 = Seamless_Map(head)[(wy - (head >> 3) * 32) * 64 + wx - (head & 7) * 32];
+        else t16 = WorldScreen(half | s2)[(wy & 31) * 32 + (wx & 31)];
       } else {
         int mx = MirrorX(x, n16, &flip);
         repeated = true;
@@ -307,7 +311,8 @@ static void CaptureMap(Hd2dScene *s) {
   }
   s->looks = g_looks, s->blocks = map8, s->dark_world = (overworld_screen_index & 0x40) != 0;
   int x0 = ax - kHd2dMargin * 8, y0 = ay - kHd2dMargin * 8;
-  if (other || s->grove != grove || s->falls != falls || s->indoors || s->w != w || s->x0 != x0 || s->y0 != y0 || memcmp(words, s->words, w * w * 2) != 0 || memcmp(look, s->look, w * w) != 0) {
+  s->open_world = open;
+  if (other || open != was_open || s->grove != grove || s->falls != falls || s->indoors || s->w != w || s->x0 != x0 || s->y0 != y0 || memcmp(words, s->words, w * w * 2) != 0 || memcmp(look, s->look, w * w) != 0) {
     s->indoors = false, s->grove = grove, s->falls = falls, s->w = s->h = w, s->x0 = x0, s->y0 = y0;
     memcpy(s->words, words, w * w * 2);
     memcpy(s->from, from, w * w * 4);
@@ -1422,7 +1427,7 @@ static void CaptureSprites(Hd2dScene *s, int only, int without) {
       p->x = wx, p->y = wy, p->size = size, p->base_y = base, p->foot_x = foot, p->foot_y = foot_y;
       p->below = player_is_indoors && (ow.kind == kHd2dOwner_Link ? link_is_on_lower_level : ow.kind == kHd2dOwner_Sprite ? sprite_floor[ow.index & 15] : ow.kind == kHd2dOwner_Ancilla ? ancilla_floor[ow.index & 15] :
                                        ow.kind == kHd2dOwner_Follower ? (tagalong_layerbits[tagalong_var2 % 20] & 0xc) == 4 : 0);
-      p->flat = letters, p->in_air = in_air, p->shade = 0, p->cover_y = king_cover, p->whirl = 0;
+      p->sheet = 0, p->flat = letters, p->in_air = in_air, p->shade = 0, p->cover_y = king_cover, p->whirl = 0;
       p->level_x = hook ? link_x_coord + 8 : -1, p->level_y = link_y_coord + 23;
       if (on_ball) p->level_x = foot, p->level_y = balls[ow.index & 15][worm].bottom - (worm < 3 && sprite_type[ow.index & 15] == 0x09 ? 16 : 8);  // below its middle, the edge of the floor may be near
       p->addr = o->flags & 1 ? ppu->objTileAdr2 : ppu->objTileAdr1;
@@ -1671,6 +1676,25 @@ static void PutBack(int k, const Left *l) {
 
 void Hd2dFar_Forget(void) { g_num_left = 0, memset(g_ball_new, 0, sizeof(g_ball_new)); }
 
+// What Link has left behind in the areas around him.
+static struct { int count; Left left[countof(g_left)]; } g_left_there[128];
+
+void Hd2dFar_ForgetAreas(void) {
+  for (int i = 0; i < 128; i++)
+    if ((i ^ overworld_screen_index) & 0x40 || !Seamless_Loaded(i & 63)) g_left_there[i].count = 0;
+}
+
+void Hd2dFar_KeepArea(int area) {
+  for (int k = 0; k < 16; k++) Hd2dFar_Leave(k, sprite_N_word[k]);
+  g_left_there[area & 127].count = g_num_left;
+  memcpy(g_left_there[area & 127].left, g_left, sizeof(g_left));
+}
+
+void Hd2dFar_EnterArea(int area) {
+  g_num_left = g_left_there[area & 127].count;
+  memcpy(g_left, g_left_there[area & 127].left, sizeof(g_left));
+}
+
 void Hd2dFar_SetView(const Hd2dRect *seen) {
   g_far_on = seen != NULL;
   if (seen) g_seen = *seen;
@@ -1884,6 +1908,70 @@ static int CaptureFar(Hd2dScene *s) {
   return done;
 }
 
+// The tiles and colours the figures of an area would have if Link went there now. Some of the tiles stay from where he was before.
+// The game already pretends to be there.
+static Hd2dSheet g_sheets[8];
+static int SheetOf(int area, const uint16 *cgram) {
+  static struct { bool used; int area; uint32 from, time; } made[countof(g_sheets)];
+  static uint16 vram[0x8000], before[128];
+  static uint32 now;
+  const uint32 from = sprite_gfx_subset_0 | sprite_gfx_subset_1 << 8 | sprite_gfx_subset_2 << 16 | (uint32)sprite_gfx_subset_3 << 24;
+  int k = 0, oldest = 0;
+  for (; k < countof(made) && !(made[k].used && made[k].area == area && made[k].from == from); k++)
+    if (made[k].time < made[oldest].time) oldest = k;
+  if (k == countof(made)) {
+    k = oldest;
+    memcpy(vram, g_zenv.vram, sizeof(vram));
+    InitializeTilesets();
+    memcpy(g_sheets[k].tiles, &g_zenv.vram[kHd2dSheetAddr], sizeof(g_sheets[k].tiles));
+    memcpy(g_zenv.vram, vram, sizeof(vram));
+    made[k].used = true, made[k].area = area, made[k].from = from;
+  }
+  made[k].time = ++now;
+  memcpy(before, &aux_palette_buffer[128], sizeof(before));
+  Overworld_LoadPalettes(kOverworldBgPalettes[area], overworld_sprite_palettes[area]);
+  for (int i = 0; i < 128; i++) g_sheets[k].colours[i] = aux_palette_buffer[128 + i] != before[i] ? aux_palette_buffer[128 + i] : cgram[128 + i];
+  return k + 1;
+}
+
+// The figures in the areas around: they stand still until Link comes over.
+static void CaptureNeighbours(Hd2dScene *s) {
+  static uint8 ram[kRam], there[kRam];
+  static Left left[countof(g_left)];
+  s->sheets = g_sheets;
+  if (!g_far_on || !Seamless_On() || main_module_index == 20 || main_module_index == 26) return;
+  const int here = overworld_screen_index & 63, num_left = g_num_left;
+  bool any = false;
+  for (int a = 0; a < 64; a++) {
+    const int size = kOverworldMapIsSmall[a] ? 512 : 1024, x0 = (a & 7) * 512, y0 = (a >> 3) * 512;
+    if (a == here || HeadOf(a) != a || g_seen.x1 + 32 < x0 || g_seen.y1 + 48 < y0 || g_seen.x0 - 48 > x0 + size || g_seen.y0 - 48 > y0 + size) continue;
+    if (!any) memcpy(ram, g_ram, kRam), memcpy(left, g_left, sizeof(left)), memcpy(g_owner_copy, g_owner, sizeof(g_owner));
+    any = true;
+    const uint8 *dead = Seamless_Loaded(a);
+    Seamless_Pretend(a);
+    const int area = overworld_screen_index;
+    memset(sprite_where_in_overworld, 0, kHomes);
+    if (dead) memcpy(overworld_sprite_was_loaded, dead, 0x200);
+    else memset(overworld_sprite_was_loaded, 0, 0x200);
+    Overworld_LoadSprites();
+    g_num_left = g_left_there[area].count, memcpy(g_left, g_left_there[area].left, sizeof(g_left));
+    const int sheet = SheetOf(area, g_zenv.ppu->cgram), first = s->num_parts;
+    memcpy(there, g_ram, kRam);
+    for (int n = 0; n < kHomes; n++) {
+      if (!sprite_where_in_overworld[n] || sprite_where_in_overworld[n] >= 0xf4 || (overworld_sprite_was_loaded[n >> 3] & 0x80 >> (n & 7))) continue;
+      const Left *l = FindLeft(n);
+      int x = ((n & 0xf) << 4 | (n >> 8 & 3) << 8) + (sprcoll_x_base & 0xff00), y = ((n & 0xf0) | (n >> 10) << 8) + (sprcoll_y_base & 0xff00);
+      if (l) x = l->vars[1] | l->vars[3] << 8, y = l->vars[0] | l->vars[2] << 8;
+      if (!IsSeen(x, y)) continue;
+      DrawWaiting(s, n);
+      memcpy(g_ram, there, kRam);
+    }
+    for (int i = first; i < s->num_parts; i++) s->parts[i].sheet = sheet;
+    memcpy(g_ram, ram, kRam), memcpy(g_owner, g_owner_copy, sizeof(g_owner));
+  }
+  if (any) g_num_left = num_left, memcpy(g_left, left, sizeof(left));
+}
+
 // The way through the mirror. The game exchanges its tiles, map and colours one after the other. Here the old world stays
 // complete until the picture is all white, and the new one is complete when it shows up.
 static struct {
@@ -1952,7 +2040,7 @@ static const Hd2dScene *Capture(void) {
   was_warp = stays;
   const bool flees = main_module_index == 24 && overworld_map_state >= 2 && overworld_map_state <= 4 && s.w != 0;  // the room fades out, the game is outside already
   if (stays || flees) {}
-  else if (player_is_indoors) CaptureRoom(&s);
+  else if (player_is_indoors) CaptureRoom(&s), s.open_world = false;
   else if (!unpacking || s.w == 0) CaptureMap(&s);
   g_shown = &s;
   s.story_night = sram_progress_indicator < 2;
@@ -1962,6 +2050,7 @@ static const Hd2dScene *Capture(void) {
   FollowJump();
   s.jump = g_jump;
   const int done = CaptureFar(&s);
+  CaptureNeighbours(&s);
   CaptureSprites(&s, -1, done);
   AddShades(&s);
   s.vram = ppu->vram;
@@ -2068,6 +2157,43 @@ const Hd2dScene *Hd2dScene_CaptureArea(int screen, bool big) {
   CaptureMap(&s);
   s.vram = g_zenv.ppu->vram, s.cgram = g_zenv.ppu->cgram, s.full_colours = g_zenv.ppu->cgram, s.bg_tile_addr = g_zenv.ppu->bgLayer[1].tileAdr;
   return &s;
+}
+
+// Where Link may go next: the areas around him, the closest one first. Returns how many there are.
+int Hd2dScene_Ahead(int areas[4]) {
+  int count = 0;
+  if (!Seamless_On() || main_module_index != 9) return 0;
+  const int x = link_x_coord + 8, y = link_y_coord + 16, here = overworld_screen_index & 63;
+  for (int far = 16; far <= 240; far += 16)
+    for (int k = 0; k < 4; k++) {
+      const int a = Seamless_AreaAt(x + far * ((k == 0) - (k == 1)), y + far * ((k == 2) - (k == 3)));
+      bool known = a < 0 || a == here;
+      for (int i = 0; i < count; i++) known |= areas[i] == a;
+      if (!known && count < 4) areas[count++] = a;
+    }
+  return count;
+}
+
+// The map as it will be when he is there. Holds all that Terrain needs, so another thread may work with it.
+void Hd2dScene_CaptureAhead(Hd2dScene *s, int area) {
+  static uint8 ram[kRam];
+  static uint16 vram[0x8000];
+  const uint32_t version = s->map_version;
+  bool moves[kHd2dMaxLooks];
+  for (int i = 0; i < kHd2dMaxLooks; i++) moves[i] = g_looks[i].moves;
+  memcpy(ram, g_ram, kRam), memcpy(vram, g_zenv.vram, sizeof(vram));
+  Seamless_ShowLoaded(true);
+  const int old = overworld_screen_index;
+  Seamless_Pretend(area);
+  Seamless_LoadDrawings(old);
+  CaptureMap(s);
+  memcpy(s->own_vram, g_zenv.vram, sizeof(s->own_vram));
+  memcpy(s->own_colours, aux_palette_buffer, sizeof(s->own_colours));
+  s->vram = s->own_vram, s->bg_tile_addr = 0x2000, s->cgram = s->full_colours = s->own_colours;
+  s->map_version = version + 1;
+  for (int i = 0; i < kHd2dMaxLooks; i++) g_looks[i].moves = moves[i];
+  Seamless_ShowLoaded(false);
+  memcpy(g_ram, ram, kRam), memcpy(g_zenv.vram, vram, sizeof(vram));
 }
 
 // The credits and the story before the title show places without Link. For the capture he stands in the middle of the picture.

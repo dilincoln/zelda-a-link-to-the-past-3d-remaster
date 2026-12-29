@@ -3,6 +3,7 @@
 #include "ancilla.h"
 #include "variables.h"
 #include "overworld.h"
+#include "hd2d/seamless.h"
 
 static const uint8 kDetectTiles_tab0[] = { 8, 24, 0, 15 };
 static const uint8 kDetectTiles_tab1[] = { 0, 0, 8, 8 };
@@ -14,9 +15,12 @@ static const uint8 kDetectTiles_tab6[] = { 15, 15, 23, 23 };
 uint8 Overworld_GetTileAttributeAtLocation(uint16 x, uint16 y) {  // 80882e
   uint16 t;
 
+  if (Seamless_On() && Seamless_AreaAt((int16)(x << 3), (int16)y) < 0)
+    return 1;  // the end of the world
+
   t = ((y - overworld_offset_base_y) & overworld_offset_mask_y) * 8;
   t |= ((x - overworld_offset_base_x) & overworld_offset_mask_x);
-  t = overworld_tileattr[t >> 1] * 4;
+  t = (Seamless_Outside(x << 3, y) ? Seamless_BlockAt(x << 3, y) : overworld_tileattr[t >> 1]) * 4;
   t |= (y & 8) >> 2;
   t |= (x & 1);
   t = GetMap16toMap8Table()[t];

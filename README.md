@@ -155,6 +155,7 @@ The filters are off by default. The "Before" pictures are the original 2D view w
 - Ambient sound: wind, water, birds, crickets, echo in caves and dungeons
 - Quick item switching, controller rumble, support for MSU-1 music
 - A tube television (CRT) with curved glass and glowing dots, and picture filters like those of classic emulators
+- One overworld without stops: walk from area to area while the camera follows you
 - Settings menu inside the game, in English and German
 - The story in [your language](#other-languages), taken from your own copy in that language
 
@@ -234,6 +235,7 @@ Choose with up and down, change with left and right or **Enter**, go back with *
 | --- | --- | --- |
 | **3D view** | on | The 3D world. Off shows the original 2D picture. Same as **H** |
 | **Camera angle** | 41 degrees | How steeply the camera looks down: 30 (low, you see far ahead) to 55 (almost from above, like the original). The picture follows while you change it, Enter goes back to 41 |
+| **Seamless overworld** | On | The overworld is one map: no stop at the border of an area, and the camera always follows Link. Off brings back the screens of the original. Only in 3D, the original picture always has them |
 | **Glow and depth** | off | Bright things glow, and what is near or far away gets a little blurry. Same as **M** |
 | **Effects** | on | Fog, weather and light moods, reflections in water and puddles, sparks, small animals and the special look of spells and weapons. Same as **E** |
 | **Day and night** | on | The light outside changes with the time. Off means it is always day |

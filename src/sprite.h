@@ -269,6 +269,7 @@ void Sprite_ResetAll();
 void Sprite_ResetAll_noDisable();
 void Sprite_ReloadAll_Overworld();
 void Sprite_OverworldReloadAll_justLoad();
+void Sprite_OverworldReloadAll_justLoad_Seamless(int area);
 void Overworld_LoadSprites();
 void Sprite_ActivateAllProxima();
 void Sprite_ProximityActivation();

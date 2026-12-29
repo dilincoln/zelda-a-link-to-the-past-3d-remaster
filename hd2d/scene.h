@@ -55,6 +55,7 @@ typedef struct Hd2dPart {
   int hidden;       // this many rows at the top are covered by something
   int stone;        // >= 0: not a figure, but a piece of the drawing of this stone
   int stone_x, stone_y;  // where in that drawing
+  int sheet;        // not 0: it stands in a neighbouring area and is drawn with sheets[sheet - 1]
 } Hd2dPart;
 
 // Something that shines: fire, lightning, magic. The torches of a room are found by Terrain.
@@ -100,6 +101,13 @@ typedef struct Hd2dLook {
   uint16_t colours[128];
   bool moves;                 // water and flowers are the ones that move in the loaded area
 } Hd2dLook;
+// The same for the figures of a neighbouring area: the second half of their tiles and all of their colours.
+typedef struct Hd2dSheet {
+  uint16_t tiles[0x1000];
+  uint16_t colours[128];
+} Hd2dSheet;
+enum { kHd2dSheetAddr = 0x5000 };
+
 enum { kHd2dMaxLooks = 64, kHd2dMovingTile = 448, kHd2dMovingTiles = 32 };
 
 enum { kHd2dPipe_Mouth = 1, kHd2dMaxMouths = 16 };
@@ -175,6 +183,8 @@ typedef struct Hd2dScene {
   uint8_t look[kHd2dMaxCells * kHd2dMaxCells];    // 0: as loaded in vram and cgram, else looks[look - 1]
   const uint16_t *full_colours;  // the same when nothing is faded out
   const Hd2dLook *looks;
+  const Hd2dSheet *sheets;
+  bool open_world;            // the areas have no borders, see seamless.h
   uint32_t map_version;       // changes whenever words/attr/size/position change
 
   const uint16_t *vram;       // 0x8000 words
@@ -234,6 +244,7 @@ typedef struct Hd2dScene {
   Hd2dLight lights[kHd2dMaxLights];
   Hd2dSpell spell;
   Hd2dWeapons weapons;
+  uint16_t own_vram[0x6000], own_colours[256];  // only for Hd2dScene_CaptureAhead
   struct { float power, x, y; } pendants[3];  // while the Master Sword is pulled: red, blue, green
 } Hd2dScene;
 
@@ -248,6 +259,9 @@ void Hd2d_BoulderStarts(int k);  // sprite k is a new boulder
 typedef struct Hd2dRect { float x0, y0, x1, y1; } Hd2dRect;
 void Hd2dFar_SetView(const Hd2dRect *seen);   // what the camera sees of the map; NULL: no 3D view
 void Hd2dFar_Forget(void);                    // another area or saved state
+void Hd2dFar_ForgetAreas(void);               // the enemies in areas that seamless.c does not keep any more
+void Hd2dFar_KeepArea(int area);              // he leaves it, they stay where they are
+void Hd2dFar_EnterArea(int area);             // and there they are when he comes back
 void Hd2dFar_Leave(int k, int home);          // the game drops sprite k, `home` is its place in the list of the area
 bool Hd2dFar_Waits(int home);                 // it stands somewhere else, do not start it at home
 void Hd2dFar_Ready(int k);                    // sprite k has been set up again
@@ -263,6 +277,8 @@ void Hd2dRoom_GroupMap(const uint16_t *words, const uint8_t *attr, const uint8_t
 void Hd2dRoom_Furniture(const uint16_t *words, uint8_t *attr, int stride);
 const Hd2dScene *Hd2dScene_Capture(void);
 const Hd2dScene *Hd2dScene_CaptureArea(int screen, bool big);  // only the map, for checks
+int Hd2dScene_Ahead(int areas[4]);
+void Hd2dScene_CaptureAhead(Hd2dScene *s, int area);
 bool Hd2dScene_Available(void);  // is there a 3D view for what the game shows now?
 
 #ifdef __cplusplus

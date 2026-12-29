@@ -26,6 +26,7 @@ extern int16 g_dsp_effects[534 * 2];
 #include "src/config.h"
 #include "hd2d/hd2d.h"
 #include "hd2d/scene.h"
+#include "hd2d/seamless.h"
 #include "hd2d/stage.h"
 #include "src/config.h"
 #include <stdlib.h>
@@ -35,6 +36,7 @@ extern int16 g_dsp_effects[534 * 2];
 #include "src/zelda_rtl.h"
 #include "src/dungeon.h"
 #include "src/overworld.h"
+#include "src/tile_detect.h"
 #include "src/load_gfx.h"
 #include "src/misc.h"
 #include "src/sprite.h"
@@ -471,6 +473,8 @@ static int Render(int slot, int first, int frames, int every, int buttons, int w
     double ms = (SDL_GetPerformanceCounter() - t) * 1000.0 / SDL_GetPerformanceFrequency();
     drawn += ok;
     if (getenv("MS")) printf("ms %d %.2f %.2f\n", i, ms, cpu);
+    if (getenv("PACE") && ms < 16) SDL_Delay(16 - (int)ms);  // as fast as the game is played, for what other threads have to finish in time
+    if (getenv("TRACE")) printf("t %d m %d.%d area %x link %d,%d seen from %d,%d ms %.1f cpu %.1f\n", i, main_module_index, submodule_index, overworld_screen_index, link_x_coord, link_y_coord, (int16)BG2HOFS_copy2, (int16)BG2VOFS_copy2, ms, cpu);
     if (g_pairs) printf("m %d.%d.%d area %x room %x blank %d mode %d bri %d mos %d ", main_module_index, submodule_index, subsubmodule_index, overworld_screen_index, dungeon_room_index, g_zenv.ppu->forcedBlank, g_zenv.ppu->mode, g_zenv.ppu->brightness, MOSAIC_copy), printf("%d: link %d,%d z %d state %d aux %d low %d seen from %d,%d\n", i, link_x_coord, link_y_coord, (int16)link_z_coord, link_player_handler_state, link_auxiliary_state, link_is_on_lower_level, BG2HOFS_copy2, BG2VOFS_copy2);
     if (getenv("PPU") && i % IntMax(every, 1) == 0) {
       const Ppu *p = g_zenv.ppu;
@@ -781,6 +785,95 @@ int Hd2dDev_Main(int argc, char **argv) {
       printf("  walk %d: %d,%d\n", i, link_x_coord - x0, link_y_coord - y0);
     }
     return main_module_index != 9 || abs(x1 - x) > 16 || abs(y1 - y) > 24;
+  }
+  if (!strcmp(mode, "seams") && argc == 2) {  // <slot>: is the ground the same from both sides of all borders?
+    extern void Hd2dDev_Seams(int half);
+    g_seamless_wanted = true;
+    SaveLoadSlot(kSaveLoad_Load, atoi(argv[1]));
+    for (int i = 0; i < 4; i++) ZeldaRunFrame(0);
+    Hd2dDev_Seams(overworld_screen_index & 0x40);
+    return 0;
+  }
+  if (!strcmp(mode, "borders") && argc == 2) {  // <slot>: over all borders of the overworld at all places. Nothing may stop, jump, or be another than if Link had come by bird
+    static uint8 ram[0x20000];
+    static uint16 vram[0x8000], map[64 * 64], colours[256];
+    int tried = 0, over = 0, bad = 0;
+    double worst = 0;
+    g_seamless_wanted = true;
+    SaveLoadSlot(kSaveLoad_Load, atoi(argv[1]));
+    for (int i = 0; i < 4; i++) ZeldaRunFrame(0);
+    const int half = overworld_screen_index & 0x40;
+    static uint8 start[0x20000];
+    static uint16 start_vram[0x8000];
+    memcpy(start, g_ram, sizeof(start)), memcpy(start_vram, g_zenv.vram, sizeof(start_vram));
+    for (int area = 0; area < 0x40; area++) {
+      if (Seamless_AreaAt((area & 7) * 512, (area >> 3) * 512) != area) continue;
+      if (getenv("AREA") && strtol(getenv("AREA"), NULL, 16) != area) continue;
+      const int size = kOverworldMapIsSmall[area] ? 512 : 1024, left = (area & 7) * 512, top = (area >> 3) * 512;
+      for (int way = 0; way < 4; way++) {
+        int last_to = -1;
+        for (int at = 8; at < size; at += 8) {
+          // Link's body is 16 pixels wide, his feet lie from 8 to 24 below his place
+          const int x = way == 2 ? left + 8 : way == 3 ? left + size - 24 : left + at - 8, y = way == 0 ? top : way == 1 ? top + size - 32 : top + at - 16;
+          const int nx = x + (way == 3 ? 40 : way == 2 ? -40 : 0), ny = y + (way == 1 ? 40 : way == 0 ? -40 : 0), to = Seamless_AreaAt(nx + 8, ny + 16);
+          if (to < 0) continue;
+          memcpy(g_ram, start, sizeof(start)), memcpy(g_zenv.vram, start_vram, sizeof(start_vram));
+          Seamless_Forget(), Hd2dFar_Forget();
+          g_look_x = x, g_look_y = y;
+          GoToArea(half | area);
+          Overworld_HandleOverlaysAndBombDoors();
+          bool free = true;
+          for (int k = -8; k <= 48 && free; k += 8)
+            for (int c = 0; c < 4; c++) {
+              const int tx = x + (c & 1) * 15 + (way == 3 ? k : way == 2 ? -k : 0), ty = y + 8 + (c >> 1) * 15 + (way == 1 ? k : way == 0 ? -k : 0);
+              const uint8 t = Overworld_GetTileAttributeAtLocation(tx >> 3, ty);
+              free &= t == 0 || t == 0x40 || t == 0x48;
+            }
+          if (!free) continue;
+          tried++;
+          link_player_handler_state = 0, link_is_in_deep_water = 0, link_z_coord = 0xffff, link_incapacitated_timer = 0, link_direction_facing = way * 2, link_is_bunny = 0, link_is_bunny_mirror = 0;
+          link_state_bits = 0, link_is_running = 0, link_picking_throw_state = 0, countdown_for_blink = 255;
+          for (int i = 0, seen = -1; i < 900 && (i < 4 || seen != (BG2HOFS_copy2 << 16 | BG2VOFS_copy2)); i++) seen = BG2HOFS_copy2 << 16 | BG2VOFS_copy2, countdown_for_blink = 255, link_disable_sprite_damage = 1, ZeldaRunFrame(0);  // until the camera has found him
+          int px = link_x_coord, py = link_y_coord, cx = (int16)BG2HOFS_copy2, cy = (int16)BG2VOFS_copy2, moved = 0, i = 0, still = 0;
+          const char *why = NULL;
+          for (; i < 70 && !why && moved < 44; i++) {
+            const uint64 t0 = SDL_GetPerformanceCounter();
+            countdown_for_blink = 255, link_disable_sprite_damage = 1, ZeldaRunFrame(1 << (4 + way));
+            const double ms = (SDL_GetPerformanceCounter() - t0) * 1000.0 / SDL_GetPerformanceFrequency();
+            if (ms > worst) worst = ms;
+            const int dx = link_x_coord - px, dy = link_y_coord - py, dcx = (int16)BG2HOFS_copy2 - cx, dcy = (int16)BG2VOFS_copy2 - cy;
+            if (main_module_index != 9 || submodule_index) why = "the game stops";
+            else if (abs(dx) > 2 || abs(dy) > 2) why = "he jumps";
+            else if (abs(dcx) > 3 || abs(dcy) > 3) why = "the camera jumps";
+            still = dx || dy ? 0 : still + 1;
+            if (still > 8) break;
+            px += dx, py += dy, cx += dcx, cy += dcy, moved += abs(dx) + abs(dy);
+          }
+          const int now = Seamless_AreaAt(link_x_coord + 8, (int16)link_y_coord + 16);
+          if (!why && still > 8) why = "he is stuck";
+          if (!why && now != (overworld_screen_index & 63)) why = "wrong area";
+          if (!why && getenv("LIST") && now != last_to) printf("%02x to %02x: %d %d %d\n", area, now, x, y, way);
+          if (!why) over++;
+          if (!why && now != last_to && now != area) {  // the same as on the usual way?
+            last_to = now;
+            memcpy(ram, g_ram, sizeof(ram)), memcpy(vram, g_zenv.vram, sizeof(vram)), memcpy(map, dung_bg2, sizeof(map)), memcpy(colours, aux_palette_buffer, sizeof(colours));
+            GoToArea(half | now);
+            Overworld_HandleOverlaysAndBombDoors();
+            const int n = overworld_area_is_big ? 64 : 32;
+            int maps = 0, tiles = 0, figures = 0, tints = 0;
+            for (int q = 0; q < 64 * 64; q++) if ((q & 63) < n && q >> 6 < n) maps += map[q] != dung_bg2[q];
+            for (int q = 0x2000; q < 0x4000; q++) tiles += (area == 5 || now == 5 || (unsigned)(q - 0x3c00) >= 0x200) && vram[q] != g_zenv.vram[q];
+            for (int q = 0x5000; q < 0x6000; q++) figures += vram[q] != g_zenv.vram[q];
+            for (int q = 0; q < 256; q++) tints += q % 16 && colours[q] != aux_palette_buffer[q];
+            if (maps || tiles || figures || tints) printf("%02x to %02x: different map %d tiles %d figures %d colours %d\n", area, now, maps, tiles, figures, tints);
+            memcpy(g_ram, ram, sizeof(ram)), memcpy(g_zenv.vram, vram, sizeof(vram));
+          }
+          if (why) bad++, printf("%02x to %02x at %d,%d going %d: %s, step %d, now %d,%d in %02x, module %d.%d\n", area, to, x, y, way, why, i, link_x_coord, link_y_coord, overworld_screen_index, main_module_index, submodule_index);
+        }
+      }
+    }
+    printf("%d places, %d without trouble, %d with, slowest step %.1f ms\n", tried, over, bad, worst);
+    return 0;
   }
   if (!strcmp(mode, "far") && argc == 3) {  // <slot> <progress>: enemies beyond the 2D picture in all areas; the game must not notice
     static uint8 ram[0x20000], vram[0x10000], sram[8192];
@@ -1120,6 +1213,7 @@ int Hd2dDev_Main(int argc, char **argv) {
   if (getenv("FINE")) g_hd2d_prefs.tube_fine = 1;
   if (getenv("OLD")) g_hd2d_prefs.tube_old = 1;
   if (getenv("GREY")) g_hd2d_prefs.grey = atoi(getenv("GREY"));
+  if (getenv("SEAMLESS")) g_hd2d_prefs.seamless = atoi(getenv("SEAMLESS"));  // 0: the overworld has borders
   if (getenv("FLAT")) Hd2d_SetEnabled(false, true);
   if (!strcmp(mode, "shot") && argc == 7)
     return Render(atoi(argv[1]), 0, atoi(argv[2]), 0, strtol(argv[3], NULL, 16), atoi(argv[4]), atoi(argv[5]), argv[6]);

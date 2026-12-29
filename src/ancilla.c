@@ -1,3 +1,4 @@
+#include "hd2d/seamless.h"
 #include "hd2d/scene.h"
 #include "ancilla.h"
 #include "variables.h"
@@ -5656,6 +5657,8 @@ OamEnt *HitStars_UpdateOamBufferPosition(OamEnt *oam) {  // 88fa00
 bool Hookshot_ShouldIEvenBotherWithTiles(int k) {  // 88fa2d
   uint16 x = Ancilla_GetX(k), y = Ancilla_GetY(k);
   if (!player_is_indoors) {
+    if (Seamless_On())
+      return false;
     if (!(ancilla_dir[k] & 2)) {
       uint16 t = y - kOverworld_OffsetBaseY[BYTE(current_area_of_player) >> 1];
       return (t < 4) || (t >= overworld_right_bottom_bound_for_scroll);

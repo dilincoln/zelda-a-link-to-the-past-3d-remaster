@@ -118,14 +118,18 @@ class Effects {
 public:
   void Init(Shader *dots, GLuint vao, GLuint vbo) { dots_ = dots, sheet_ = new Shader(kSheetVs, kSheetFs), vao_ = vao, vbo_ = vbo; }
 
+  static bool Alike(int a, int b) { return (a == kHd2dMood_Graves || a == kHd2dMood_Chapel) && (b == kHd2dMood_Graves || b == kHd2dMood_Chapel); }
   void SetTint(const Vec3 &t) { tint_ = t; }  // the light of the time of day, on everything that does not shine itself
   void Draw(const Hd2dScene &s, const Terrain &terrain, const Mat4 &vp, const Vec3 &at, float time, float dt, int rw, int rh, bool filters, const float (&area)[4]) {
-    if (s.mood != mood_) {
-      const bool same = (mood_ == kHd2dMood_Graves || mood_ == kHd2dMood_Chapel) && (s.mood == kHd2dMood_Graves || s.mood == kHd2dMood_Chapel);
+    // On the open overworld nothing is dark in between: what was in the air fades out before the new comes.
+    const bool leaves = s.mood != mood_ && s.open_world && mood_ && mood_ < kHd2dMood_Palace && strength_ > 0 && !getenv("INSTANT") && !Alike(mood_, s.mood);
+    if (s.mood != mood_ && !leaves) {
+      const bool same = Alike(mood_, s.mood);
       if (!same) strength_ = 0, falls_.clear(), steps_.clear(), frogs_.clear();
       mood_ = s.mood, full_ = 1;
     }
-    strength_ = getenv("INSTANT") ? 1 : std::min(strength_ + std::min(dt, 0.05f) / 1.5f, 1.0f);
+    if (leaves) strength_ = std::max(strength_ - std::min(dt, 0.05f) / 0.7f, 0.0f);
+    else strength_ = getenv("INSTANT") ? 1 : std::min(strength_ + std::min(dt, 0.05f) / 1.5f, 1.0f);
     if (!mood_) return;
     // When the game fades the picture out or in, they go with it.
     float now = 0, full = 1;
@@ -140,7 +144,7 @@ public:
     const float left = (float)(s.x0 + kHd2dMargin * 8), top = (float)(s.y0 + kHd2dMargin * 8);
     grove_ = mood_ >= kHd2dMood_GroveFog;
     for (int k = 0; k < 4; k++) rect_[k] = area[k];
-    home_[0] = left, home_[1] = top, home_[2] = left + (s.w - 2 * kHd2dMargin) * 8, home_[3] = top + (s.h - 2 * kHd2dMargin) * 8;
+    if (!leaves) home_[0] = left, home_[1] = top, home_[2] = left + (s.w - 2 * kHd2dMargin) * 8, home_[3] = top + (s.h - 2 * kHd2dMargin) * 8;
     const int palace = mood_ >= kHd2dMood_Palace && mood_ <= kHd2dMood_PalaceLast ? mood_ - kHd2dMood_Palace : -1;
     if (palace >= 0) rect_[0] = at.x - 900, rect_[1] = at.z - 900, rect_[2] = at.x + 900, rect_[3] = at.z + 900;
     dark_ = s.dark;

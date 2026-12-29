@@ -46,6 +46,9 @@ enum {
   kFeatures0_SwitchLRLimit = 32768,
 
   kFeatures0_DimFlashes = 65536,
+
+  // The overworld without stops between its areas, see hd2d/seamless.h. Only with the 3D view.
+  kFeatures0_SeamlessWorld = 131072,
 };
 
 #define enhanced_features0 (*(uint32*)(g_ram+0x64c))
@@ -56,6 +59,7 @@ enum {
 #define hud_cur_item_x (*(uint8*)(g_ram+0x656))
 #define hud_cur_item_l (*(uint8*)(g_ram+0x657))
 #define hud_cur_item_r (*(uint8*)(g_ram+0x658))
+#define seamless_music_timer (*(uint8*)(g_ram+0x659))
 
 
 

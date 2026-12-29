@@ -12,7 +12,7 @@ ifeq (${OS},Windows_NT)
     CFLAGS:=${CFLAGS} -D_USE_MATH_DEFINES
     SDLFLAGS:=-Wl,-Bstatic $(shell sdl2-config --static-libs)
 else
-    SDLFLAGS:=$(shell sdl2-config --libs) -lm
+    SDLFLAGS:=$(shell sdl2-config --libs) -lm -pthread
 endif
 
 .PHONY: all clean clean_obj clean_gen
